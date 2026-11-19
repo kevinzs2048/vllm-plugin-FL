@@ -1127,10 +1127,20 @@ class PlatformFL(Platform):
             )
             if has_vllm_c:
                 default = ["vllm_c", "native"]
+        norm = default
+        if cls.vendor_name == "amd":
+            # AMD: route the IR norm ops to FlagGems kernels.
+            from vllm_fl.dispatch.backends.vendor.amd.c_ops_bridge import (
+                IR_PROVIDER,
+                register_flaggems_ir_impls,
+            )
+
+            if register_flaggems_ir_impls():
+                norm = [IR_PROVIDER, *default]
         return IrOpPriorityConfig.with_default(
             default,
-            rms_norm=default,
-            fused_add_rms_norm=default,
+            rms_norm=norm,
+            fused_add_rms_norm=norm,
         )
 
     @staticmethod

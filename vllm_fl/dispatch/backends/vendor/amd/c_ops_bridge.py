@@ -276,5 +276,82 @@ def install_python_patches() -> None:
         if hasattr(mod, "invoke_fused_moe_wna16_triton_kernel"):
             mod.invoke_fused_moe_wna16_triton_kernel = gems_wna16
             patched.append(f"{mod_name}.invoke_fused_moe_wna16_triton_kernel")
+    register_flaggems_ir_impls()
+    # W4A16 grouped linear -> FlagGems w4a16_gemm (ahead of vLLM's Triton /
+    # HIP mixed-precision kernels).
+    if os.environ.get("VLLM_FL_AMD_GEMS_W4A16", "1") == "1":
+        from vllm_fl.dispatch.backends.vendor.amd.w4a16_linear import (
+            register_first_for_rocm,
+        )
+
+        register_first_for_rocm()
+        patched.append("mixed_precision_linear->FlagGemsW4A16LinearKernel")
     atexit.register(_dump_stats)
     logger.info("AMD FlagGems python patches: %s", patched)
+
+
+# --------------------------------------------------------------------------
+# vLLM IR ops (rms_norm / fused_add_rms_norm) -> FlagGems provider
+# --------------------------------------------------------------------------
+
+IR_PROVIDER = "flaggems"
+_IR_REGISTERED = False
+
+
+def _rms_supported(x, weight, epsilon, variance_size=None) -> bool:
+    return variance_size is None
+
+
+def _fadd_rms_supported(x, x_residual, weight, epsilon, variance_size=None) -> bool:
+    return variance_size is None
+
+
+def register_flaggems_ir_impls() -> bool:
+    """Register FlagGems implementations for vLLM IR norm ops (idempotent).
+
+    GemmaRMSNorm / Qwen3.5 norms reach the kernels only through
+    ``vllm.ir.ops.{rms_norm,fused_add_rms_norm}``; with just the ``native``
+    provider they decompose into 6-7 elementwise/reduce launches per call.
+    """
+    global _IR_REGISTERED
+    if _IR_REGISTERED:
+        return True
+    try:
+        from vllm import ir
+    except Exception:
+        return False
+
+    @ir.ops.rms_norm.register_impl(IR_PROVIDER, supports_args=_rms_supported)
+    def _gems_ir_rms_norm(
+        x: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        variance_size: int | None = None,
+    ) -> torch.Tensor:
+        _count("ir::rms_norm")
+        import flag_gems
+
+        if weight is None:
+            weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+        return flag_gems.rms_norm(x, [x.shape[-1]], weight, epsilon)
+
+    @ir.ops.fused_add_rms_norm.register_impl(
+        IR_PROVIDER, supports_args=_fadd_rms_supported, inplace=True
+    )
+    def _gems_ir_fused_add_rms_norm(
+        x: torch.Tensor,
+        x_residual: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        variance_size: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _count("ir::fused_add_rms_norm")
+        from flaggems_vllm import fused_add_rms_norm
+
+        if weight is None:
+            weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+        return fused_add_rms_norm(x, x_residual, [x.shape[-1]], weight, epsilon)
+
+    _IR_REGISTERED = True
+    logger.info("Registered FlagGems provider for vLLM IR rms_norm/fused_add_rms_norm")
+    return True

@@ -104,6 +104,16 @@ from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_fl.dispatch.io_common import managed_inference_mode
 from vllm_fl.worker.runtime import _initialize_fl_runtime
 
+if getattr(torch.version, "hip", None):
+    # AMD: WorkerBase.__init__ applies the IR-op priority (which names the
+    # FlagGems provider) before _initialize_fl_runtime runs, so the provider
+    # must exist as soon as the worker module is imported.
+    from vllm_fl.dispatch.backends.vendor.amd.c_ops_bridge import (
+        register_flaggems_ir_impls as _register_flaggems_ir_impls,
+    )
+
+    _register_flaggems_ir_impls()
+
 logger = init_logger(__name__)
 
 

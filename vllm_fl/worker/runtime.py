@@ -62,43 +62,79 @@ def _initialize_fl_runtime(rank: int) -> None:
 
 
 def _enable_except(flag_gems, blacklist: list[str], common: dict) -> None:
-    """Enable every FlagGems op except *blacklist*.
+    """Enable every FlagGems ATen op except *blacklist* (op-level, exact).
 
-    ``flag_gems.enable(unused=...)`` is not honoured for every operator in
-    FlagGems 5.4.0 — blacklisted ATen overloads such as ``pow.Scalar`` still get
-    their CUDA kernel replaced, which breaks backends whose Triton compiler
-    rejects the generated code. Deriving an explicit whitelist from the full
-    operator list keeps the exclusion effective, and falls back to ``unused=``
-    when the operator list cannot be read.
+    ``flag_gems.only_enable(include=...)`` resolves ``include`` through
+    ``FULL_CONFIG_BY_FUNC``, i.e. by *function* name.  Passing ATen op names
+    (``pow.Tensor_Scalar``, ``mul.Tensor`` ...) therefore only matches the
+    handful of ops whose op name equals their function name (~50 of 1788):
+    ``mul``/``pow``/``mean``/``div``/``exp``/``softmax``/``mm``... silently
+    stayed on the native HIP kernels.  Build the registrar directly with
+    op-level matching (``full_config_by_func=None``) instead.
 
-    Only AMD calls this today: the other backends have a working
-    ``enable(unused=...)`` path on their own stacks and this has not been
-    validated on their hardware, so their behaviour is left untouched.
+    FlagGems' own vendor exclusions (``CUSTOMIZED_UNUSED_OPS`` of the active
+    backend) are kept unless ``VLLM_FL_GEMS_IGNORE_VENDOR_UNUSED=1``.
+
+    Only AMD calls this today.
     """
+    import os
+
     excluded = set(blacklist)
     try:
-        all_ops = [entry[0] for entry in flag_gems._FULL_CONFIG]
+        full = list(flag_gems._FULL_CONFIG)
+        all_ops = [entry[0] for entry in full]
     except Exception as e:  # pragma: no cover - depends on FlagGems internals
         logger.error(
             "[FlagGems] _FULL_CONFIG unavailable (%s); falling back to "
-            "enable(unused=...) which may not exclude pow/float_power — "
-            "AMD Triton will reject __nv_powf symbols if hit.",
+            "enable(unused=...)",
             e,
         )
         flag_gems.enable(unused=blacklist, **common)
         return
 
-    include = [op for op in all_ops if op not in excluded]
+    vendor_unused: set[str] = set()
+    if os.environ.get("VLLM_FL_GEMS_IGNORE_VENDOR_UNUSED", "0") != "1":
+        try:
+            from flag_gems.runtime import backend as gems_backend
+
+            vendor_unused = set(gems_backend.get_unused_ops(flag_gems.vendor_name))
+        except Exception:
+            vendor_unused = set()
+
+    include = []
+    for entry in full:
+        op_name, fn = entry[0], entry[1]
+        fn_name = getattr(fn, "__name__", "")
+        base = op_name.split(".", 1)[0]
+        if op_name in excluded:
+            continue
+        if fn_name in vendor_unused or base in vendor_unused:
+            continue
+        include.append(op_name)
     missed = excluded.difference(all_ops)
     if missed:
         logger.warning(
             "[FlagGems] Blacklisted ops not present in the operator list: %s",
             sorted(missed),
         )
+    try:
+        from flag_gems.logging_utils import setup_flaggems_logging
+    except Exception:  # pragma: no cover
+        setup_flaggems_logging = None
+    flag_gems.current_work_registrar = flag_gems.registrar(
+        full,
+        user_include_ops=include,
+        user_exclude_ops=[],
+        cpp_patched_ops=list(set(flag_gems.aten_patch_list)),
+        full_config_by_func=None,
+        lib=flag_gems.aten_lib,
+    )
+    if setup_flaggems_logging is not None:
+        setup_flaggems_logging(**common)
     logger.info(
-        "[FlagGems] Enabling %d of %d ops (excluding %d blacklisted).",
+        "[FlagGems] Enabled %d of %d ATen op overloads (blacklist %d, vendor-unused %s).",
         len(include),
         len(all_ops),
-        len(all_ops) - len(include),
+        len(excluded),
+        sorted(vendor_unused),
     )
-    flag_gems.only_enable(include=include, **common)
