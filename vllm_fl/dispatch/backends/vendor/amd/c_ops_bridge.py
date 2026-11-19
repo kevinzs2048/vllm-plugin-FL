@@ -272,7 +272,7 @@ def install_python_patches() -> None:
     )
 
     tiled = gems_fused_moe.invoke_fused_moe_wna16_triton_kernel
-    gemv_max_pairs = int(os.environ.get("VLLM_FL_AMD_MOE_GEMV_MAX_PAIRS", "32"))
+    gemv_max_pairs = int(os.environ.get("VLLM_FL_AMD_MOE_GEMV_MAX_PAIRS", "128"))
 
     def gems_wna16(A, B, C, B_scale, B_zp, topk_weights, sorted_token_ids,
                    expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
