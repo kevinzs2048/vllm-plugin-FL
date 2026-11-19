@@ -55,7 +55,13 @@ class AttentionFLBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: AttentionSpec | None = None,
     ) -> list[int | MultipleOf]:
-        vllm_config = get_current_vllm_config()
+        # vLLM 0.32 calls this from get_kv_cache_spec() outside a
+        # set_current_vllm_config() context; fall back to the generic answer.
+        from vllm.config.vllm import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return [MultipleOf(16)]
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         if (

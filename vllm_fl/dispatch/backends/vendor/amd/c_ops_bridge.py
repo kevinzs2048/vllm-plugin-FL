@@ -1,0 +1,280 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+
+"""AMD: route vLLM native-extension ops and vLLM-internal Triton kernels to
+FlagGems / FlagGems-vllm.
+
+An ``empty`` vLLM build ships no ``_C`` / ``_moe_C`` / ``_C_cache_ops``
+kernels.  Several vLLM code paths (modular MoE experts, MoE activation,
+KV-cache writes, ...) call those ops directly through ``torch.ops`` and bypass
+the plugin's dispatch layer.  This module
+
+* defines the missing schemas that the generic schema list does not carry
+  (``_moe_C``), and
+* registers FlagGems implementations for them on the CUDA (= HIP) key,
+
+so that every such call lands in a FlagGems Triton kernel instead of raising
+or silently falling back to a native kernel.
+
+``install_python_patches`` swaps vLLM-internal Triton kernels (which are not
+FlagGems) for their FlagGems equivalents.
+
+Every bridged call is counted; set ``VLLM_FL_BRIDGE_STATS=/path.json`` to dump
+the counts at process exit (one file per pid).
+"""
+
+from __future__ import annotations
+
+import atexit
+import collections
+import json
+import logging
+import os
+from contextlib import suppress
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+BRIDGE_COUNTS: collections.Counter = collections.Counter()
+_LIBS: dict[str, torch.library.Library] = {}
+_INSTALLED = False
+_PATCHED = False
+
+# Schemas the generic plugin list does not define (copied from vLLM v0.32.0
+# csrc/moe/torch_bindings.cpp).
+_EXTRA_SCHEMAS = [
+    (
+        "_moe_C",
+        "topk_softmax(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
+        "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
+        "bias, Tensor? is_padding) -> ()",
+    ),
+    (
+        "_moe_C",
+        "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids=None, "
+        "Tensor? expert_map=None) -> ()",
+    ),
+    (
+        "_moe_C",
+        "moe_align_block_size(Tensor topk_ids, int num_experts, int block_size, "
+        "Tensor! sorted_token_ids, Tensor! experts_ids, "
+        "Tensor! num_tokens_post_pad, Tensor? maybe_expert_map, "
+        "Tensor(a!)? scatter_idx=None) -> ()",
+    ),
+    ("_C", "silu_and_mul(Tensor! result, Tensor input) -> ()"),
+    ("_C", "gelu_and_mul(Tensor! out, Tensor input) -> ()"),
+    ("_C", "gelu_tanh_and_mul(Tensor! out, Tensor input) -> ()"),
+    ("_C", "rms_norm(Tensor! result, Tensor input, Tensor? weight, float epsilon) -> ()"),
+    (
+        "_C",
+        "fused_add_rms_norm(Tensor! input, Tensor! residual, Tensor? weight, "
+        "float epsilon) -> ()",
+    ),
+    (
+        "_C_cache_ops",
+        "reshape_and_cache_flash(Tensor key, Tensor value, Tensor! key_cache, "
+        "Tensor! value_cache, Tensor slot_mapping, str kv_cache_dtype, "
+        "Tensor k_scale, Tensor v_scale) -> ()",
+    ),
+]
+
+
+def _count(name: str) -> None:
+    BRIDGE_COUNTS[name] += 1
+
+
+# --------------------------------------------------------------------------
+# Implementations (all FlagGems / FlagGems-vllm)
+# --------------------------------------------------------------------------
+
+
+def _moe_align_block_size(
+    topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+    num_tokens_post_pad, maybe_expert_map=None, scatter_idx=None,
+):
+    _count("_moe_C::moe_align_block_size")
+    if maybe_expert_map is not None or scatter_idx is not None:
+        raise NotImplementedError(
+            "FlagGems moe_align_block_size bridge: expert_map/scatter_idx unsupported"
+        )
+    from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_triton
+
+    moe_align_block_size_triton(
+        topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+        num_tokens_post_pad,
+    )
+
+
+def _topk_softmax(
+    topk_weights, topk_indices, token_expert_indices, gating_output,
+    renormalize, bias=None, is_padding=None,
+):
+    _count("_moe_C::topk_softmax")
+    if bias is not None:
+        raise NotImplementedError("FlagGems topk_softmax bridge: bias")
+    from flaggems_vllm import topk_softmax
+
+    topk_softmax(topk_weights, topk_indices, token_expert_indices, gating_output,
+                 renormalize)
+    # Same contract as the native kernel / plugin FL router: padded rows carry
+    # no expert weight.
+    if is_padding is not None:
+        topk_weights.masked_fill_(is_padding[: topk_weights.shape[0]].unsqueeze(1), 0.0)
+
+
+def _moe_sum(input, output, topk_ids=None, expert_map=None):
+    _count("_moe_C::moe_sum")
+    if expert_map is not None:
+        raise NotImplementedError("FlagGems moe_sum bridge: expert_map")
+    from flaggems_vllm import moe_sum
+
+    moe_sum(input, output)
+
+
+def _silu_and_mul(out, x):
+    _count("_C::silu_and_mul")
+    from flaggems_vllm import silu_and_mul_out
+
+    d = x.shape[-1] // 2
+    silu_and_mul_out(x[..., :d], x[..., d:], out)
+
+
+def _gelu_and_mul(out, x):
+    _count("_C::gelu_and_mul")
+    from flaggems_vllm import gelu_and_mul
+
+    d = x.shape[-1] // 2
+    out.copy_(gelu_and_mul(x[..., :d], x[..., d:], "none"))
+
+
+def _gelu_tanh_and_mul(out, x):
+    _count("_C::gelu_tanh_and_mul")
+    from flaggems_vllm import gelu_and_mul
+
+    d = x.shape[-1] // 2
+    out.copy_(gelu_and_mul(x[..., :d], x[..., d:], "tanh"))
+
+
+def _rms_norm(out, x, weight, eps):
+    _count("_C::rms_norm")
+    import flag_gems
+
+    if weight is None:
+        weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+    out.copy_(flag_gems.rms_norm(x, [x.shape[-1]], weight, eps))
+
+
+def _fused_add_rms_norm(x, residual, weight, eps):
+    _count("_C::fused_add_rms_norm")
+    from flaggems_vllm import fused_add_rms_norm
+
+    if weight is None:
+        weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+    out, res = fused_add_rms_norm(x, residual, [x.shape[-1]], weight, eps)
+    if out.data_ptr() != x.data_ptr():
+        x.copy_(out)
+    if res.data_ptr() != residual.data_ptr():
+        residual.copy_(res)
+
+
+def _reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping,
+                             kv_cache_dtype, k_scale, v_scale):
+    _count("_C_cache_ops::reshape_and_cache_flash")
+    from flaggems_vllm import reshape_and_cache_flash
+
+    reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping,
+                            kv_cache_dtype, k_scale, v_scale)
+
+
+_IMPLS = {
+    ("_moe_C", "moe_align_block_size"): _moe_align_block_size,
+    ("_moe_C", "topk_softmax"): _topk_softmax,
+    ("_moe_C", "moe_sum"): _moe_sum,
+    ("_C", "silu_and_mul"): _silu_and_mul,
+    ("_C", "gelu_and_mul"): _gelu_and_mul,
+    ("_C", "gelu_tanh_and_mul"): _gelu_tanh_and_mul,
+    ("_C", "rms_norm"): _rms_norm,
+    ("_C", "fused_add_rms_norm"): _fused_add_rms_norm,
+    ("_C_cache_ops", "reshape_and_cache_flash"): _reshape_and_cache_flash,
+}
+
+
+def _dump_stats() -> None:
+    path = os.environ.get("VLLM_FL_BRIDGE_STATS")
+    if not path or not BRIDGE_COUNTS:
+        return
+    root, ext = os.path.splitext(path)
+    with suppress(Exception), open(f"{root}.{os.getpid()}{ext or '.json'}", "w") as f:
+        json.dump(dict(BRIDGE_COUNTS), f, indent=1, sort_keys=True)
+
+
+def _lib(ns: str) -> torch.library.Library:
+    if ns not in _LIBS:
+        _LIBS[ns] = torch.library.Library(ns, "FRAGMENT")
+    return _LIBS[ns]
+
+
+def install_c_op_bridge() -> None:
+    """Define missing schemas and register FlagGems impls (idempotent)."""
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    _INSTALLED = True
+    for ns, schema in _EXTRA_SCHEMAS:
+        name = schema.split("(")[0]
+        ops = getattr(torch.ops, ns)
+        if hasattr(ops, name):
+            continue
+        with suppress(RuntimeError):
+            _lib(ns).define(schema)
+    for (ns, name), fn in _IMPLS.items():
+        try:
+            _lib(ns).impl(name, fn, "CUDA")
+        except RuntimeError as e:  # already has a CUDA kernel (native build)
+            logger.warning("FlagGems bridge skipped %s::%s: %s", ns, name, e)
+    atexit.register(_dump_stats)
+    logger.info("AMD FlagGems C-op bridge installed: %s",
+                ", ".join(f"{ns}::{n}" for ns, n in _IMPLS))
+
+
+# --------------------------------------------------------------------------
+# vLLM-internal Triton kernels -> FlagGems
+# --------------------------------------------------------------------------
+
+
+def _counted(name, fn):
+    def wrapper(*args, **kwargs):
+        _count(name)
+        return fn(*args, **kwargs)
+
+    wrapper.__wrapped__ = fn
+    wrapper.__name__ = getattr(fn, "__name__", name)
+    return wrapper
+
+
+def install_python_patches() -> None:
+    """Replace vLLM's own Triton kernels with FlagGems ones (idempotent)."""
+    global _PATCHED
+    if _PATCHED:
+        return
+    _PATCHED = True
+    import importlib
+
+    from flag_gems.fused import fused_moe as gems_fused_moe
+
+    patched = []
+    # MoE int4/int8 WNA16 grouped GEMM (vLLM fused_moe_kernel_gptq_awq).
+    gems_wna16 = _counted(
+        "py::invoke_fused_moe_wna16_triton_kernel",
+        gems_fused_moe.invoke_fused_moe_wna16_triton_kernel,
+    )
+    for mod_name in (
+        "vllm.model_executor.layers.fused_moe.fused_moe",
+        "vllm.model_executor.layers.fused_moe.experts.triton_moe",
+    ):
+        mod = importlib.import_module(mod_name)
+        if hasattr(mod, "invoke_fused_moe_wna16_triton_kernel"):
+            mod.invoke_fused_moe_wna16_triton_kernel = gems_wna16
+            patched.append(f"{mod_name}.invoke_fused_moe_wna16_triton_kernel")
+    atexit.register(_dump_stats)
+    logger.info("AMD FlagGems python patches: %s", patched)

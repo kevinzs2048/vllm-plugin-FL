@@ -245,3 +245,11 @@ def register_op_schemas():
 
     # Library registrations are removed when the Library is garbage-collected.
     register_op_schemas._libs = libs
+
+    # AMD: back the native-extension ops vLLM calls directly with FlagGems.
+    if getattr(torch.version, "hip", None):
+        from vllm_fl.dispatch.backends.vendor.amd.c_ops_bridge import (
+            install_c_op_bridge,
+        )
+
+        install_c_op_bridge()

@@ -20,6 +20,16 @@ def _initialize_fl_runtime(rank: int) -> None:
     patch_mm_encoder_attention()
     register_oot_ops()
 
+    import torch
+
+    if getattr(torch.version, "hip", None):
+        # AMD: swap vLLM-internal Triton kernels for FlagGems ones.
+        from vllm_fl.dispatch.backends.vendor.amd.c_ops_bridge import (
+            install_python_patches,
+        )
+
+        install_python_patches()
+
     if not fl_envs.USE_FLAGGEMS:
         return
 
