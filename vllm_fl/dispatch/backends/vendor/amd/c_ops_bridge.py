@@ -295,7 +295,7 @@ def install_python_patches() -> None:
                 num_tokens_post_padded, mul_routed_weight, top_k,
                 config["BLOCK_SIZE_M"], block_shape[1],
                 {"BLOCK_N": 64, "BLOCK_K": 64 if A.size(1) % 64 == 0 else 32,
-                 "num_warps": 4, "num_stages": 1})
+                 "num_warps": 4, "num_stages": 1, "FAST_DEQ": True})
         _count("py::moe_wna16_tiled")
         return tiled(A, B, C, B_scale, B_zp, topk_weights, sorted_token_ids,
                      expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
