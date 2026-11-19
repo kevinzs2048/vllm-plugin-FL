@@ -100,6 +100,14 @@ def _enable_except(flag_gems, blacklist: list[str], common: dict) -> None:
             vendor_unused = set(gems_backend.get_unused_ops(flag_gems.vendor_name))
         except Exception:
             vendor_unused = set()
+    # Ops verified on the target arch can be taken back from FlagGems'
+    # vendor exclusion list (e.g. add/cos are bit-exact on gfx1150).
+    forced = {
+        op.strip()
+        for op in os.environ.get("VLLM_FL_GEMS_FORCE_OPS", "").split(",")
+        if op.strip()
+    }
+    vendor_unused -= forced
 
     include = []
     for entry in full:
