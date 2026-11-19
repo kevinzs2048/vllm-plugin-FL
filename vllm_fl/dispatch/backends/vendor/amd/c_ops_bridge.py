@@ -266,7 +266,10 @@ def install_python_patches() -> None:
     # MoE int4/int8 WNA16 grouped GEMM (vLLM fused_moe_kernel_gptq_awq).
     # Few (token, expert) pairs (decode) -> FlagGems MoE W4A16 GEMV; else the
     # FlagGems tiled kernel.
-    from flag_gems.fused.moe_w4a16_gemv import invoke_fused_moe_wna16_gemv
+    from flag_gems.fused.moe_w4a16_gemv import (
+        invoke_fused_moe_wna16_gemv,
+        invoke_fused_moe_wna16_tiled_v2,
+    )
 
     tiled = gems_fused_moe.invoke_fused_moe_wna16_triton_kernel
     gemv_max_pairs = int(os.environ.get("VLLM_FL_AMD_MOE_GEMV_MAX_PAIRS", "32"))
@@ -282,6 +285,17 @@ def install_python_patches() -> None:
                 A, B, C, B_scale, topk_weights, sorted_token_ids, expert_ids,
                 num_tokens_post_padded, mul_routed_weight, top_k,
                 config["BLOCK_SIZE_M"], block_shape[1])
+        if (use_int4_w4a16 and B_zp is None and block_shape is not None
+                and B.stride(2) == 1 and A.size(1) % 32 == 0):
+            # prefill: single-read/reshape-unpack tiles (~6% over the
+            # byte-shifter kernel on gfx1150)
+            _count("py::moe_wna16_tiled_v2")
+            return invoke_fused_moe_wna16_tiled_v2(
+                A, B, C, B_scale, topk_weights, sorted_token_ids, expert_ids,
+                num_tokens_post_padded, mul_routed_weight, top_k,
+                config["BLOCK_SIZE_M"], block_shape[1],
+                {"BLOCK_N": 64, "BLOCK_K": 64 if A.size(1) % 64 == 0 else 32,
+                 "num_warps": 4, "num_stages": 1})
         _count("py::moe_wna16_tiled")
         return tiled(A, B, C, B_scale, B_zp, topk_weights, sorted_token_ids,
                      expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
