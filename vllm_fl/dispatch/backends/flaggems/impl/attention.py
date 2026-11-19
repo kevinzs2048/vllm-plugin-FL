@@ -41,6 +41,15 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
 
+import os as _os
+
+import torch as _torch
+
+# AMD only (validated on gfx1150); set VLLM_FL_AMD_DECODE_SPLITKV=0 to disable.
+_AMD_DECODE_SPLITKV = bool(getattr(_torch.version, "hip", None)) and (
+    _os.environ.get("VLLM_FL_AMD_DECODE_SPLITKV", "1") == "1"
+)
+
 
 class AttentionFLBackend(AttentionBackend):
     accept_output_buffer: bool = True
@@ -586,6 +595,33 @@ class AttentionFLImpl(AttentionImpl):
                     q_descale=layer._q_scale.expand(descale_shape),
                     k_descale=layer._k_scale.expand(descale_shape),
                     v_descale=layer._v_scale.expand(descale_shape),
+                )
+                return output
+            elif (
+                max_seqlen_q == 1
+                and _AMD_DECODE_SPLITKV
+                and self.alibi_slopes is None
+                and not self.logits_soft_cap
+                and (self.sliding_window is None or tuple(self.sliding_window) == (-1, -1))
+                and not is_quantized_kv_cache(self.kv_cache_dtype)
+                and (self.head_size & (self.head_size - 1)) == 0
+            ):
+                # Decode-only batch: FlagGems-vllm split-KV flash-decoding
+                # (graph-safe; 2.9x faster than flash_attn_varlen_func at 3K
+                # context on gfx1150, on par at short context).
+                from flaggems_vllm.ops.paged_decode_splitkv import (
+                    paged_decode_splitkv,
+                )
+
+                paged_decode_splitkv(
+                    query[:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    output[:num_actual_tokens],
+                    block_table,
+                    seqused_k,
+                    max_seqlen_k,
+                    self.scale,
                 )
                 return output
             else:
