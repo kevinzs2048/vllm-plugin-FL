@@ -116,10 +116,14 @@ def _topk_softmax(
 
     topk_softmax(topk_weights, topk_indices, token_expert_indices, gating_output,
                  renormalize)
-    # Same contract as the native kernel / plugin FL router: padded rows carry
-    # no expert weight.
+    # Same contract as the native kernel (csrc/moe/topk_softmax_kernels.cu):
+    # padded rows get expert id -1, which moe_align skips, so no expert GEMM
+    # runs for them (and a NaN hidden state there cannot leak into real
+    # rows).  Their weight is zeroed too, as in the grouped-topk router.
     if is_padding is not None:
-        topk_weights.masked_fill_(is_padding[: topk_weights.shape[0]].unsqueeze(1), 0.0)
+        pad = is_padding[: topk_weights.shape[0]].unsqueeze(1)
+        topk_indices.masked_fill_(pad, -1)
+        topk_weights.masked_fill_(pad, 0.0)
 
 
 def _moe_sum(input, output, topk_ids=None, expert_map=None):

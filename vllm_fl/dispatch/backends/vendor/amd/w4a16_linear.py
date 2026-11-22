@@ -57,9 +57,12 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
             x.data = x.data.contiguous()
             return x
 
+        act_dtype = self.config.act_type
+
         def w_s_layout(x: BasevLLMParameter) -> BasevLLMParameter:
             permute_param_layout_(x, input_dim=1, output_dim=0)
-            x.data = x.data.contiguous()
+            # convert once here instead of a cast kernel on every forward
+            x.data = x.data.to(act_dtype).contiguous()
             return x
 
         self._transform_param(layer, self.w_q_name, w_q_layout)
@@ -75,8 +78,9 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
         x_2d = x.reshape(-1, x.shape[-1])
         if x_2d.stride(-1) != 1:
             x_2d = x_2d.contiguous()
-        y = w4a16_gemm(x_2d, w_q, w_s.to(x.dtype) if w_s.dtype != x.dtype else w_s,
-                       c.group_size, bias)
+        if w_s.dtype != x.dtype:  # only if act dtype differs from config
+            w_s = w_s.to(x.dtype)
+        y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
         return y.reshape(x.shape[:-1] + (c.partition_weight_shape[1],))
 
 
