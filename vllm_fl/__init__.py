@@ -218,6 +218,12 @@ def register_model():
     """Register FL-specific models not yet upstream."""
     _patch_ascend_torch_accelerator()
 
+    from vllm.platforms import current_platform
+    if current_platform.device_type == "cpu" and _arm_cpu_platform() is not None:
+        from vllm_fl.models.minicpm5_registration import register_minicpm5
+
+        register_minicpm5()
+
     # General plugins are loaded independently in spawned model-inspection and
     # worker processes, so all runtime compatibility hooks must be idempotent.
     from vllm_fl.patches.qwen3_5_text import apply_qwen3_5_text_patches
@@ -264,6 +270,13 @@ def register_model():
         )
 
         install_arm_cpu_packed_w4a8()
+        from vllm_fl.quantization.arm_cpu_sigmoid_moe import install_arm_sigmoid_w4a8
+
+        install_arm_sigmoid_w4a8()
+        if os.environ.get("FL_MINICPM5_DSPARK") == "1":
+            from vllm_fl.spec_decode.dspark_cpu import install_dspark_cpu
+
+            install_dspark_cpu()
         from vllm_fl.patches.minicpmv47_cpu_model import install_cpu_model_hooks
 
         install_cpu_model_hooks()

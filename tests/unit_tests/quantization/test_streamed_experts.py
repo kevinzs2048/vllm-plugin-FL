@@ -59,7 +59,7 @@ class TestStreamedExperts(unittest.TestCase):
             w13_weight=w13, w2_weight=w2, w13_weight_scale=s13, w2_weight_scale=s2
         )
 
-    def build(self, checkpoint=None):
+    def build(self, checkpoint=None, text_only=False):
         routed = torch.nn.Module()
         for name, tensor in self.raw.items():
             routed.register_parameter(
@@ -84,6 +84,9 @@ class TestStreamedExperts(unittest.TestCase):
                 model=NS(layers=[NS(mlp=NS(experts=NS(routed_experts=routed)))])
             ),
         )
+        if text_only:
+            model.model = model.language_model.model
+            del model.language_model
         return StreamedExperts(model), routed
 
     def test_exact_packing_and_completed_postprocess(self):
@@ -112,6 +115,21 @@ class TestStreamedExperts(unittest.TestCase):
                     self.assertEqual(stream.pending_bytes, 0)
                     self.assertEqual(stream.report["experts"], 2)
                     self.assertEqual(layer.w13_weight.numel(), 0)
+
+    def test_text_model_prefix_and_exact_packing(self):
+        with patch(
+            "vllm.model_executor.layers.fused_moe.oracle.w4a8_int8.make_w4a8_int8_moe_kernel",
+            return_value=object(),
+        ):
+            stream, layer = self.build(text_only=True)
+            weights = [(name.replace("model.language_model.layers", "model.layers"), tensor)
+                       for name, tensor in self.weights.items()]
+            self.assertEqual(list(stream.weights(weights)), [])
+            self.assertTrue(torch.equal(self.reference[0], layer.w13_weight_packed))
+            self.assertTrue(torch.equal(self.reference[1], layer.w2_weight_packed))
+            self.assertTrue(all(name.startswith("model.layers.0.mlp.experts.routed_experts.")
+                                for name in stream.loaded_names))
+            self.assertEqual(stream.report["experts"], 2)
 
     def test_incomplete_and_duplicate_rejected(self):
         stream, layer = self.build()

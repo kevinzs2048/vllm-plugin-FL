@@ -16,7 +16,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_in
 logger = logging.getLogger(__name__)
 
 _EXPERT = re.compile(
-    r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"^model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
     r"(gate_proj|up_proj|down_proj)\.(weight_packed|weight_scale|weight_shape)$"
 )
 
@@ -49,7 +49,10 @@ class StreamedExperts:
         )
         if self.mmap_dir:
             self.mmap_dir.mkdir(parents=True, exist_ok=True)
-        for idx, block in enumerate(model.language_model.model.layers):
+        backbone = getattr(model, "language_model", model).model
+        layer_prefix = "language_model.model.layers" if hasattr(model, "language_model") else "model.layers"
+        self.parameter_prefixes = {}
+        for idx, block in enumerate(backbone.layers):
             routed = getattr(
                 getattr(block.mlp, "experts", None), "routed_experts", None
             )
@@ -68,6 +71,7 @@ class StreamedExperts:
             if routed.w2_weight.shape != (e, h, two_i // 2):
                 raise ValueError("Unexpected expert dimensions")
             self.layers[idx] = (routed, e, h, two_i // 2)
+            self.parameter_prefixes[idx] = f"{layer_prefix}.{idx}.mlp.experts.routed_experts"
             for name in (
                 "w13_weight",
                 "w2_weight",
@@ -142,7 +146,7 @@ class StreamedExperts:
             routing_tables=layer._expert_routing_tables(),
         )
         layer._fl_streamed_experts_complete = True
-        prefix = f"language_model.model.layers.{idx}.mlp.experts.routed_experts."
+        prefix = self.parameter_prefixes[idx] + "."
         self.loaded_names.update(prefix + n for n, _ in layer.named_parameters())
 
     @staticmethod
