@@ -62,10 +62,8 @@ def prepare_g32(kernel, layer):
     scales = scales.to(torch.bfloat16).contiguous()
     packed = operators.pack(weight, scales, 0)
     layer._fl_arm_g32_packed = torch.nn.Parameter(packed, requires_grad=False)
-    if split:
-        layer._fl_arm_g32_prefill = torch.nn.Parameter(
-            operators.pack(weight, scales, split), requires_grad=False
-        )
+    # One canonical Neon packing serves both phases. SME prefill reorders only
+    # its prefix into call-local scratch inside the TLE Raw compute entry.
     setattr(layer, kernel.w_q_name, None)
     setattr(layer, kernel.w_s_name, None)
     kernel._fl_arm_g32 = (operators, n, k, split)
@@ -84,13 +82,17 @@ def apply_g32(kernel, layer, x, bias):
     # enabling it must not change the one-token decode matrix implementation.
     rows = x.numel() // k
     packed = layer._fl_arm_g32_packed
-    if split and rows >= 32:
-        packed = layer._fl_arm_g32_prefill
-    else:
+    if rows < 32:
         split = 0
-    out = operators.linear(
-        x.reshape(-1, k).float().contiguous(), packed, n, split, workers, sme_workers
+    args = (
+        x.reshape(-1, k).float().contiguous(),
+        packed,
+        n,
+        split,
+        workers,
+        sme_workers,
     )
+    out = operators.linear(*args, True) if split else operators.linear(*args)
     out = out.to(x.dtype).reshape(*x.shape[:-1], n)
     return out if bias is None else out + bias.to(out.dtype)
 

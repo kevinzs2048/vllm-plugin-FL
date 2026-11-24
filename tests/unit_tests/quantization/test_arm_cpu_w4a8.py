@@ -71,6 +71,57 @@ class TestArmCpuPackedW4A8(unittest.TestCase):
     def test_installer_is_idempotent(self):
         self.assertFalse(install_arm_cpu_packed_w4a8())
 
+    def test_g32_hybrid_keeps_only_one_persistent_weight(self):
+        from types import SimpleNamespace
+
+        from vllm_fl.ops.arm_operator_backend import flaggems_ops
+        from vllm_fl.quantization.arm_cpu_native import apply_g32, prepare_g32
+
+        n, k = 128, 96
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(
+            torch.zeros(n, k, dtype=torch.int8), requires_grad=False
+        )
+        layer.scales = torch.nn.Parameter(
+            torch.ones(n, k // 32, dtype=torch.bfloat16), requires_grad=False
+        )
+        kernel = SimpleNamespace(
+            config=SimpleNamespace(
+                partition_weight_shape=(k, n),
+                group_size=32,
+                zero_points=False,
+                has_g_idx=False,
+            ),
+            w_q_name="weight",
+            w_s_name="scales",
+        )
+        with patch.dict(
+            "os.environ",
+            FL_ARM_NATIVE="1",
+            FL_ARM_OPERATOR_BACKEND="raw",
+            FL_ARM_SME_FRACTION="0.5",
+            FL_ARM_SME_THREADS="1",
+        ):
+            self.assertTrue(prepare_g32(kernel, layer))
+            self.assertEqual(
+                list(dict(layer.named_parameters())), ["_fl_arm_g32_packed"]
+            )
+            self.assertFalse(hasattr(layer, "_fl_arm_g32_prefill"))
+            x = torch.randn(1, k, dtype=torch.bfloat16)
+            expected = (
+                flaggems_ops("w4a8_g32")
+                .linear(
+                    x.float(),
+                    layer._fl_arm_g32_packed,
+                    n,
+                    0,
+                    torch.get_num_threads(),
+                    1,
+                )
+                .bfloat16()
+            )
+            self.assertTrue(torch.equal(apply_g32(kernel, layer, x, None), expected))
+
     def test_g32_packed_checkpoint_matches_stock_signed_codes(self):
         """Packed G32 must be unpacked even when native shape guards fail."""
         from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
