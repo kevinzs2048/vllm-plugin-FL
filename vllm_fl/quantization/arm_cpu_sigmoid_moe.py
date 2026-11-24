@@ -77,10 +77,10 @@ class ArmSigmoidW4A8Experts(CPUExpertsInt4):
                 x, ids, gates, w1, w2, h, inter, 32
             )
         else:
-            # Functional baseline for prefill/verification. The same selected
-            # routing tensors enter vLLM's native INT4 arithmetic, not its router.
-            result = torch.ops._C.dynamic_4bit_int_moe(
-                x, ids, gates, w1, w2, h, inter, 2 * inter, 32, False, 2
+            # Keep the installed expert GEMMs, but fuse output weighting and
+            # ordered reduction to avoid the full weighted-output temporary.
+            result = flaggems_ops("w4a8_g32").moe_prefill(
+                x, ids, gates, w1, w2, h, inter, 32
             )
         return result.to(hidden_states.dtype)
 

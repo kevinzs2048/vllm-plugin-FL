@@ -194,14 +194,15 @@ class TestArmSigmoidW4A8(unittest.TestCase):
             _activation_kind=lambda activation: 2,
         )
         bias = torch.linspace(-0.3, 0.3, experts)
-        for rows in (1, 4):
+        for rows in (1, 4, 128, 512):
             with self.subTest(rows=rows):
                 x = torch.randn(rows, hidden, generator=generator).bfloat16()
                 logits = torch.randn(rows, experts, generator=generator)
                 scores = logits.sigmoid()
-                ids = torch.argsort(scores + bias, dim=-1, descending=True)[
-                    :, :top
-                ].contiguous()
+                # Preserve the unsorted Top-K order before FP32 normalization.
+                ids = (
+                    (scores + bias).topk(top, dim=-1, sorted=False).indices.contiguous()
+                )
                 weights = scores.gather(1, ids)
                 weights = (weights / weights.sum(-1, keepdim=True)).contiguous()
                 expected = torch.ops._C.dynamic_4bit_int_moe(
