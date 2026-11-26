@@ -75,11 +75,14 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         if weight_scale.numel() != weight.shape[0]:
             raise ValueError("FL W8A8 requires one scale per output channel")
 
-        # FlagGems scaled_mm consumes B in [K, N] layout. Keep scales as [N].
+        # FlagGems w8a8_scaled_mm consumes the checkpoint [N, K] layout (K
+        # contiguous: each weight row is streamed once by the decode GEMV).
+        # flag_gems.scaled_mm is FP8-only since FlagGems #6614, so the int8
+        # GEMM lives in flag_gems.fused.w8a8_gemm. Keep scales as [N].
         replace_parameter(
             layer,
             w_q_name,
-            torch.nn.Parameter(weight.t().contiguous(), requires_grad=False),
+            torch.nn.Parameter(weight.data.contiguous(), requires_grad=False),
         )
         replace_parameter(
             layer,
@@ -99,13 +102,13 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flag_gems import scaled_mm
+        from flag_gems.fused.w8a8_gemm import w8a8_scaled_mm
 
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
         x_2d = x.reshape(-1, original_shape[-1]).contiguous()
         x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
-        output = scaled_mm(
+        output = w8a8_scaled_mm(
             x_q,
             weight,
             x_scale,
@@ -113,7 +116,7 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
             bias=bias,
             out_dtype=x.dtype,
         )
-        return output.reshape(*original_shape[:-1], weight.shape[1])
+        return output.reshape(*original_shape[:-1], weight.shape[0])
 
 
 def register_fl_w8a8_linear_kernel(registry: dict) -> bool:

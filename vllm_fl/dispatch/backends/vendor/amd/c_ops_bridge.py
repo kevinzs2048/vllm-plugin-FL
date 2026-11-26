@@ -311,6 +311,54 @@ def install_python_patches() -> None:
         if hasattr(mod, "invoke_fused_moe_wna16_triton_kernel"):
             mod.invoke_fused_moe_wna16_triton_kernel = gems_wna16
             patched.append(f"{mod_name}.invoke_fused_moe_wna16_triton_kernel")
+    # MoE W8A8 INT8 (dynamic per-token, per-channel) grouped GEMM in
+    # FlagGems-vllm fused_experts_impl: few (token, expert) pairs (decode) ->
+    # FlagGems MoE W8A8 GEMV (the tiled kernel spends a 16-row tl.dot tile on
+    # one valid row); prefill keeps the FlagGems-vllm tiled int8 kernel.
+    try:
+        from flaggems_vllm.ops import fused_moe as fgv_fused_moe
+    except Exception as e:  # FlagGems-vllm absent: nothing to patch
+        fgv_fused_moe = None
+        logger.info("FlagGems-vllm fused_moe not patched: %s", e)
+    if fgv_fused_moe is not None and not getattr(
+            fgv_fused_moe.invoke_fused_moe_triton_kernel, "_fl_w8a8_gemv", False):
+        from flag_gems.fused.moe_w8a8_gemv import invoke_fused_moe_w8a8_gemv
+
+        fgv_tiled = fgv_fused_moe.invoke_fused_moe_triton_kernel
+        w8a8_gemv_max_pairs = int(os.environ.get("VLLM_FL_AMD_MOE_W8A8_GEMV_MAX_PAIRS", "64"))
+
+        def gems_w8a8(A, B, C, A_scale, B_scale, topk_weights, sorted_token_ids,
+                      expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
+                      config, compute_type, use_fp8_w8a8=False, use_int8_w8a8=False,
+                      use_int8_w8a16=False, use_int4_w4a16=False,
+                      per_channel_quant=False, block_shape=None, B_bias=None,
+                      FUSE_SILU=False, direct_sum=False, out_top_k=1):
+            if (use_int8_w8a8 and per_channel_quant and block_shape is None
+                    and B_bias is None and not FUSE_SILU and not direct_sum
+                    and A.dtype == torch.int8 and B.stride(2) == 1
+                    and A.size(0) * top_k <= w8a8_gemv_max_pairs):
+                _count("py::moe_w8a8_gemv")
+                return invoke_fused_moe_w8a8_gemv(
+                    A, B, C, A_scale, B_scale, topk_weights, sorted_token_ids,
+                    expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
+                    config["BLOCK_SIZE_M"])
+            _count("py::moe_triton_tiled")
+            return fgv_tiled(A, B, C, A_scale, B_scale, topk_weights, sorted_token_ids,
+                             expert_ids, num_tokens_post_padded, mul_routed_weight,
+                             top_k, config, compute_type, use_fp8_w8a8, use_int8_w8a8,
+                             use_int8_w8a16, use_int4_w4a16, per_channel_quant,
+                             block_shape, B_bias, FUSE_SILU=FUSE_SILU,
+                             direct_sum=direct_sum, out_top_k=out_top_k)
+
+        gems_w8a8._fl_w8a8_gemv = True
+        fgv_fused_moe.invoke_fused_moe_triton_kernel = gems_w8a8
+        patched.append("flaggems_vllm.fused_moe.invoke_fused_moe_triton_kernel(+w8a8 gemv)")
+    # Qwen3.5/3.6 GDN chunk prefill / packed decode / causal conv1d ->
+    # FlagGems-vllm (see gdn_flaggems.py for contracts and what stays native).
+    if os.environ.get("VLLM_FL_AMD_GEMS_GDN", "1") == "1":
+        from vllm_fl.dispatch.backends.vendor.amd import gdn_flaggems
+
+        patched += gdn_flaggems.install(_count)
     register_flaggems_ir_impls()
     # W4A16 grouped linear -> FlagGems w4a16_gemm (ahead of vLLM's Triton /
     # HIP mixed-precision kernels).
