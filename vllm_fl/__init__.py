@@ -205,6 +205,12 @@ def _init_vendor_device():
 
         apply_flagtree_target_info()
 
+        # Qwen4 MoE checkpoints on vLLM's qwen4_exp package (config mapping,
+        # INT8 PLE, QSA prefill); import hooks, so before model imports.
+        from vllm_fl.models.qwen4_exp_amd import install as install_qwen4_exp_amd
+
+        install_qwen4_exp_amd()
+
 
 def _install_metax_compat():
     """Apply the MetaX vLLM 0.28 compatibility shims before any kernel runs.
@@ -390,6 +396,11 @@ def register_model():
     if vendor_name != "nvidia":
         # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
         _register_gdn_packed_decode_patch()
+
+    if vendor_name == "amd":
+        from vllm_fl.models.qwen4_exp_amd import install as install_qwen4_exp_amd
+
+        install_qwen4_exp_amd()
 
     if vendor_name == "nvidia":
         from vllm_fl.patches.minicpmo_audio import patch_minicpmo_audio_budget
