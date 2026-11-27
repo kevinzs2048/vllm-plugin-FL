@@ -307,6 +307,9 @@ def _install_qsa_prefill(m) -> None:
     orig_forward_qsa = impl_cls.forward_qsa
     mode = os.environ.get("VLLM_FL_QWEN4_QSA_DENSE", "1")
     hybrid = os.environ.get("VLLM_FL_QWEN4_QSA_HYBRID", "1") == "1"
+    union = os.environ.get("VLLM_FL_QWEN4_QSA_UNION", "1") == "1"
+    # dense rows (selection = every token up to the row) on the union kernel too
+    union_all = os.environ.get("VLLM_FL_QWEN4_QSA_UNION_ALL", "1") == "1"
     checked = [0]
 
     def caches(self, kv_cache):
@@ -362,6 +365,53 @@ def _install_qsa_prefill(m) -> None:
         output.index_copy_(0, idx_s, out_s)
         return True
 
+    def run_union(self, layer, query, kv_cache, md, output, width):
+        """Dense prefix on flash attention, sparse rows on the tile-union kernel."""
+        from flaggems_vllm import flash_attn_varlen_func
+        from flaggems_vllm.ops.qwen4_qsa import qsa_union_attention
+
+        starts = md.query_start_loc.tolist()
+        seq_lens = md.seq_lens.tolist()
+        dense_reqs, dense_rows, cu, used, sparse_rows, sparse_reqs = [], [], [0], [], [], []
+        for r, seq_len in enumerate(seq_lens):
+            qs, qe = starts[r], starts[r + 1]
+            ctx = seq_len - (qe - qs)
+            nd = 0 if union_all else max(0, min(qe - qs, width - ctx))
+            if nd:
+                dense_reqs.append(r)
+                dense_rows.append((qs, qs + nd))
+                cu.append(cu[-1] + nd)
+                used.append(ctx + nd)
+            if qs + nd < qe:
+                sparse_rows.append((qs + nd, qe))
+                sparse_reqs.append(r)
+        dev = query.device
+        key_cache, value_cache = caches(self, kv_cache)
+        output.zero_()  # rows past query_start_loc[-1] must stay 0 (gate is applied to all)
+        if dense_rows:
+            contiguous = len(dense_rows) == 1
+            if contiguous:
+                (a, b), = dense_rows
+                q_d, out_d = query[a:b], output[a:b]
+            else:
+                idx_d = torch.cat([torch.arange(a, b, device=dev) for a, b in dense_rows])
+                q_d = query.index_select(0, idx_d)
+                out_d = torch.empty_like(q_d)
+            flash_attn_varlen_func(
+                q=q_d, k=key_cache, v=value_cache, out=out_d,
+                cu_seqlens_q=torch.tensor(cu, dtype=torch.int32, device=dev),
+                max_seqlen_q=max(b - a for a, b in dense_rows),
+                seqused_k=torch.tensor(used, dtype=torch.int32, device=dev),
+                max_seqlen_k=max(used), softmax_scale=self.scale, causal=True,
+                block_table=md.block_table.index_select(0, torch.tensor(dense_reqs, device=dev)),
+                num_splits=0)
+            if not contiguous:
+                output.index_copy_(0, idx_d, out_d)
+        if sparse_rows:
+            qsa_union_attention(query, key_cache, value_cache, layer.topk_indices_buffer,
+                                md.block_table, sparse_rows, sparse_reqs, out=output,
+                                scale=self.scale)
+
     def run_dense(self, query, kv_cache, md, output):
         from flaggems_vllm import flash_attn_varlen_func
 
@@ -383,8 +433,10 @@ def _install_qsa_prefill(m) -> None:
         eligible = (mode != "0" and n > 0 and md.max_query_len > 1
                     and output_scale is None and output_block_scale is None
                     and not torch.cuda.is_current_stream_capturing())
-        if eligible and md.max_seq_len <= width:
+        if eligible and md.max_seq_len <= width and not (union and union_all):
             run_dense(self, query, kv_cache, md, output)
+        elif eligible and union:
+            run_union(self, layer, query, kv_cache, md, output, width)
         elif not (eligible and hybrid
                   and run_hybrid(self, layer, query, kv_cache, md, output, token_to_req, width)):
             return orig_forward_qsa(self, layer, query, key, value, kv_cache, md, output,
@@ -415,6 +467,76 @@ def _patch_qsa_tiles(m) -> None:
              f"block_n, target_splits, partial_warps = {block_n}, {splits}, {warps}")
             for splits in (8, 4, 1)]
     _rewrite_function(m, "qsa_sparse_paged_attention", subs)
+
+
+@_on_import("vllm.models.qwen4_exp.amd.ops.qsa")
+def _patch_qsa_indexer(m) -> None:
+    # Indexer logits for prefill-sized row chunks on tensor cores (FlagGems-vllm);
+    # vLLM's kernel is FP32 elementwise and re-reads every key per query row.
+    if os.environ.get("VLLM_FL_QWEN4_QSA_INDEX_TC", "1") != "1":
+        return
+    import torch
+
+    orig = m.qsa_mqa_paged
+
+    def qsa_mqa_paged(q, k_cache, page_table, token_to_req, query_positions,
+                      sequence_lengths, compress_ratio, num_columns=None, score_scale=None):
+        if q.shape[0] >= 64 and not torch.cuda.is_current_stream_capturing():
+            from flaggems_vllm.ops.qwen4_qsa import qsa_mqa_paged_tc
+
+            return qsa_mqa_paged_tc(q, k_cache, page_table, token_to_req, query_positions,
+                                    sequence_lengths, compress_ratio, num_columns, score_scale)
+        return orig(q, k_cache, page_table, token_to_req, query_positions,
+                    sequence_lengths, compress_ratio, num_columns, score_scale)
+
+    m.qsa_mqa_paged = qsa_mqa_paged
+
+
+@_on_import("vllm.models.qwen4_exp.amd.hyperconnection")
+def _patch_hc_upmix(m) -> None:
+    # Prefill: fuse the HC up-projection with the gate mix (FlagGems-vllm) so the
+    # [M, hc*hidden] gate is never written; decode keeps vLLM's path.
+    if os.environ.get("VLLM_FL_QWEN4_HC_UPMIX", "1") != "1":
+        return
+    import torch
+
+    from vllm.models.qwen4_exp.amd.ops.hc import hc_silu
+
+    cls = m.GatedResidual
+    orig_mix, orig_cm = cls.mix, cls.combine_and_mix
+
+    def fused_ok(x):
+        return x.shape[0] >= 64 and not torch.cuda.is_current_stream_capturing()
+
+    def finish(self, xn):
+        from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
+
+        if self.use_combine:
+            lora, injection, _ = self.input_mix_weight_down_block_inject(xn).split(
+                [self.lora_rank, self.hc_count, self.pad_size], dim=-1)
+        else:
+            lora, injection = self.input_mix_weight_down(xn), None
+        lora = hc_silu(lora, self.hc_count)
+        return hc_up_gate_mix(lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
+
+    def mix(self, hidden_states):
+        if not fused_ok(hidden_states):
+            return orig_mix(self, hidden_states)
+        xn = m.grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight,
+                                     self.config.rms_norm_eps, self.hc_count)
+        block_input, injection = finish(self, xn)
+        return hidden_states, block_input, injection
+
+    def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        if not fused_ok(hidden_states):
+            return orig_cm(self, hidden_states, prev_block_output, prev_injection)
+        hidden_states, xn = m.hc_combine_norm(hidden_states, prev_block_output, prev_injection,
+                                              self.hc_norm.weight, self.config.rms_norm_eps,
+                                              self.hc_count)
+        block_input, injection = finish(self, xn)
+        return hidden_states, block_input, injection
+
+    cls.mix, cls.combine_and_mix = mix, combine_and_mix
 
 
 def install() -> None:

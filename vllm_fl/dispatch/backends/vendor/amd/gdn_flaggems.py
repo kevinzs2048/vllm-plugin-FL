@@ -133,8 +133,20 @@ def install(count=None) -> list[str]:
         setattr(fn, _MARK, True)
     import os
 
-    # subset selection for A/B: VLLM_FL_AMD_GEMS_GDN_OPS=chunk,packed,conv
-    ops = set(os.environ.get("VLLM_FL_AMD_GEMS_GDN_OPS", "chunk,packed,conv").split(","))
+    # subset selection for A/B: VLLM_FL_AMD_GEMS_GDN_OPS=chunk,packed,conv,post_conv
+    ops = set(os.environ.get("VLLM_FL_AMD_GEMS_GDN_OPS", "chunk,packed,conv,post_conv").split(","))
+    if "post_conv" in ops and hasattr(gdn, "fused_post_conv_prep"):
+        # vLLM's kernel walks tokens fastest (grid (L/16, H+HV)); on gfx1151 that
+        # is 10-14x slower than heads-fastest at 4K-16K tokens (same math).
+        from flaggems_vllm.ops.gdn_prefill_post_conv import fused_post_conv_prep as fg_post
+
+        def post_conv(*args, **kwargs):
+            count("py::gdn_fused_post_conv_prep")
+            return fg_post(*args, **kwargs)
+
+        setattr(post_conv, _MARK, True)
+        gdn.fused_post_conv_prep = post_conv
+        patched.append(f"{_GDN_MODULE}.fused_post_conv_prep")
     if "chunk" in ops:
         fla_chunk.chunk_gated_delta_rule_fwd = chunk_fwd
         patched.append(f"{_FLA_CHUNK_MODULE}.chunk_gated_delta_rule_fwd")
