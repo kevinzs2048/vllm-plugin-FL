@@ -187,6 +187,24 @@ def _reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping,
                             kv_cache_dtype, k_scale, v_scale)
 
 
+def _top_k_per_row_decode(logits, next_n, seq_lens, indices, num_rows, stride0,
+                          stride1, top_k):
+    _count("_C::top_k_per_row_decode")
+    from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
+
+    top_k_per_row_decode(logits, next_n, seq_lens, indices, num_rows, stride0,
+                         stride1, top_k)
+
+
+def _top_k_per_row_prefill(logits, row_starts, row_ends, indices, num_rows,
+                           stride0, stride1, top_k):
+    _count("_C::top_k_per_row_prefill")
+    from flaggems_vllm.ops.top_k_per_row_prefill import top_k_per_row_prefill
+
+    top_k_per_row_prefill(logits, row_starts, row_ends, indices, num_rows,
+                          stride0, stride1, top_k)
+
+
 _IMPLS = {
     ("_moe_C", "moe_align_block_size"): _moe_align_block_size,
     ("_moe_C", "topk_softmax"): _topk_softmax,
@@ -197,6 +215,9 @@ _IMPLS = {
     ("_C", "rms_norm"): _rms_norm,
     ("_C", "fused_add_rms_norm"): _fused_add_rms_norm,
     ("_C_cache_ops", "reshape_and_cache_flash"): _reshape_and_cache_flash,
+    # Qwen4Exp QSA indexer (ROCm path of qsa_select_paged_tokens)
+    ("_C", "top_k_per_row_decode"): _top_k_per_row_decode,
+    ("_C", "top_k_per_row_prefill"): _top_k_per_row_prefill,
 }
 
 
