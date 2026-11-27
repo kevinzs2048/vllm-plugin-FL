@@ -496,6 +496,12 @@ def _patch_qsa_indexer(m) -> None:
 def _patch_hc_upmix(m) -> None:
     # Prefill: fuse the HC up-projection with the gate mix (FlagGems-vllm) so the
     # [M, hc*hidden] gate is never written; decode keeps vLLM's path.
+    if os.environ.get("VLLM_FL_QWEN4_HC_NORM", "1") == "1":
+        # combine + grouped RMSNorm with streams fastest (FlagGems-vllm; same
+        # math, 16K tokens 5.0 -> 4.0 ms); used by prefill and decode.
+        from flaggems_vllm.ops.qwen4_hc_norm import hc_combine_norm as fg_hc_norm
+
+        m.hc_combine_norm = fg_hc_norm
     if os.environ.get("VLLM_FL_QWEN4_HC_UPMIX", "1") != "1":
         return
     import torch
