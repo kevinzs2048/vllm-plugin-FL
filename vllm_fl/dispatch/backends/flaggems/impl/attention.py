@@ -49,6 +49,12 @@ import torch as _torch
 _AMD_DECODE_SPLITKV = bool(getattr(_torch.version, "hip", None)) and (
     _os.environ.get("VLLM_FL_AMD_DECODE_SPLITKV", "1") == "1"
 )
+# AMD prefill: GQA-packed causal attention (FlagGems-vllm), one K/V tile read per
+# KV head instead of per query head; 2.9-3.3x flash_attn_varlen_func on gfx1151
+# at head_dim 256. VLLM_FL_AMD_GQA_PREFILL=0 disables.
+_AMD_GQA_PREFILL = bool(getattr(_torch.version, "hip", None)) and (
+    _os.environ.get("VLLM_FL_AMD_GQA_PREFILL", "1") == "1"
+)
 
 
 class AttentionFLBackend(AttentionBackend):
@@ -623,6 +629,36 @@ class AttentionFLImpl(AttentionImpl):
                     max_seqlen_k,
                     self.scale,
                 )
+                return output
+            elif (
+                _AMD_GQA_PREFILL
+                and max_seqlen_q > 1
+                and attn_metadata.causal
+                and self.alibi_slopes is None
+                and not self.logits_soft_cap
+                and (self.sliding_window is None or tuple(self.sliding_window) == (-1, -1))
+                and not is_quantized_kv_cache(self.kv_cache_dtype)
+                and self.head_size in (64, 128, 256)
+                and self.num_heads % self.num_kv_heads == 0
+                and self.num_heads // self.num_kv_heads in (2, 4, 8)
+                and not _torch.cuda.is_current_stream_capturing()
+            ):
+                from flaggems_vllm.ops.gqa_prefill_attention import (
+                    gqa_paged_causal_attention,
+                )
+
+                starts = cu_seqlens_q.tolist()
+                lens = seqused_k.tolist()
+                ranges, reqs, pos0 = [], [], []
+                for r in range(len(starts) - 1):
+                    a, b = starts[r], starts[r + 1]
+                    if b > a:
+                        ranges.append((a, b))
+                        reqs.append(r)
+                        pos0.append(lens[r] - (b - a))
+                gqa_paged_causal_attention(
+                    query[:num_actual_tokens], key_cache, value_cache, block_table,
+                    ranges, reqs, pos0, out=output[:num_actual_tokens], scale=self.scale)
                 return output
             else:
                 flash_attn_varlen_func(

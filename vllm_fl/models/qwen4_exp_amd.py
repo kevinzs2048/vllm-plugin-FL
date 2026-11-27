@@ -310,6 +310,8 @@ def _install_qsa_prefill(m) -> None:
     union = os.environ.get("VLLM_FL_QWEN4_QSA_UNION", "1") == "1"
     # dense rows (selection = every token up to the row) on the union kernel too
     union_all = os.environ.get("VLLM_FL_QWEN4_QSA_UNION_ALL", "1") == "1"
+    # optional: dense rows on the GQA-packed causal kernel (measured equal to the union path)
+    dense_gqa = os.environ.get("VLLM_FL_QWEN4_QSA_DENSE_GQA", "0") == "1"
     checked = [0]
 
     def caches(self, kv_cache):
@@ -376,7 +378,7 @@ def _install_qsa_prefill(m) -> None:
         for r, seq_len in enumerate(seq_lens):
             qs, qe = starts[r], starts[r + 1]
             ctx = seq_len - (qe - qs)
-            nd = 0 if union_all else max(0, min(qe - qs, width - ctx))
+            nd = 0 if (union_all and not dense_gqa) else max(0, min(qe - qs, width - ctx))
             if nd:
                 dense_reqs.append(r)
                 dense_rows.append((qs, qs + nd))
@@ -388,7 +390,14 @@ def _install_qsa_prefill(m) -> None:
         dev = query.device
         key_cache, value_cache = caches(self, kv_cache)
         output.zero_()  # rows past query_start_loc[-1] must stay 0 (gate is applied to all)
-        if dense_rows:
+        if dense_rows and dense_gqa:
+            from flaggems_vllm.ops.gqa_prefill_attention import gqa_paged_causal_attention
+
+            gqa_paged_causal_attention(
+                query, key_cache, value_cache, md.block_table, dense_rows, dense_reqs,
+                [u - (b - a) for u, (a, b) in zip(used, dense_rows)], out=output,
+                scale=self.scale)
+        elif dense_rows:
             contiguous = len(dense_rows) == 1
             if contiguous:
                 (a, b), = dense_rows
@@ -433,7 +442,7 @@ def _install_qsa_prefill(m) -> None:
         eligible = (mode != "0" and n > 0 and md.max_query_len > 1
                     and output_scale is None and output_block_scale is None
                     and not torch.cuda.is_current_stream_capturing())
-        if eligible and md.max_seq_len <= width and not (union and union_all):
+        if eligible and md.max_seq_len <= width and not (union and (union_all or dense_gqa)):
             run_dense(self, query, kv_cache, md, output)
         elif eligible and union:
             run_union(self, layer, query, kv_cache, md, output, width)
