@@ -176,7 +176,10 @@ def _patch_engram_default(m) -> None:
 
             if model_has_engram_layers(self.model_config):
                 force = os.environ.get("VLLM_FL_QWEN4_PLE_CPU_OFFLOAD")
-                if force is not None:
+                text = self.model_config.hf_text_config
+                if getattr(text, "ple_embedding_dtype", None) == "int8_row":
+                    offload = False  # the INT8 table has no pinned-host path
+                elif force is not None:
                     offload = force == "1"
                 else:
                     import psutil
@@ -184,7 +187,7 @@ def _patch_engram_default(m) -> None:
                     offload = psutil.virtual_memory().total >= 64 * 2**30
                 if not offload:
                     self.engram_config = EngramConfig(cpu_offload=False)
-                    logger.info("Qwen4 PLE table kept on the device (host RAM < 64 GiB)")
+                    logger.info("Qwen4 PLE table kept on the device (INT8 table or host RAM < 64 GiB)")
         return orig(self)
 
     cls._resolve_and_verify_engram_config = resolve
@@ -214,11 +217,18 @@ def _patch_ngram_embedding(m) -> None:
             rows = sum(output_partition_sizes)
             for name, dim, dtype in (("weight", input_size_per_partition, torch.int8),
                                      ("weight_scale", 1, torch.float32)):
-                param = nn.Parameter(layer.allocate_embedding_weight(rows, dim, dtype),
-                                     requires_grad=False)
+                data = layer.allocate_embedding_weight(rows, dim, dtype)
+                if name == "weight_scale":
+                    data.fill_(float("nan"))  # unloaded rows are detected below
+                param = nn.Parameter(data, requires_grad=False)
                 set_weight_attrs(param, {"input_dim": 1, "output_dim": 0})
                 set_weight_attrs(param, extra_weight_attrs)
                 layer.register_parameter(name, param)
+
+        def process_weights_after_loading(self, layer) -> None:
+            n = layer.shard_indices.org_vocab_end_index - layer.shard_indices.org_vocab_start_index
+            if not bool(torch.isfinite(layer.weight_scale[:n]).all()):
+                raise ValueError("INT8 PLE checkpoint is missing per-row scales for some rows")
 
         def embedding(self, layer, input_):
             rows = layer.weight[input_]
@@ -334,7 +344,7 @@ def _install_qsa_prefill(m) -> None:
 
         idx_d, idx_s = rows(dense_rows), rows(sparse_rows)
         key_cache, value_cache = caches(self, kv_cache)
-        output[n:].zero_()
+        output.zero_()  # rows past query_start_loc[-1] must stay 0 (gate is applied to all)
         out_d = torch.empty((idx_d.numel(), *query.shape[1:]), dtype=query.dtype, device=dev)
         flash_attn_varlen_func(
             q=query.index_select(0, idx_d), k=key_cache, v=value_cache, out=out_d,
@@ -356,7 +366,7 @@ def _install_qsa_prefill(m) -> None:
         from flaggems_vllm import flash_attn_varlen_func
 
         n = md.num_actual_tokens
-        output[n:].zero_()
+        output.zero_()  # as the original: rows past query_start_loc[-1] stay 0
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         flash_attn_varlen_func(
             q=query[:n], k=key_cache, v=value_cache, out=output[:n],
