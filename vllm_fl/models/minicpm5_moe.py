@@ -17,6 +17,7 @@ each call resolves the current phase thread count inside the operator.
 
 import copy
 import os
+import platform
 from collections.abc import Iterable
 from itertools import islice
 
@@ -149,6 +150,7 @@ class MiniCPM5Gate(nn.Module):
         self.weight = weight
         self.e_score_correction_bias = correction_bias
         self.stable_max_rows = stable_max_rows
+        self.ordered_projection = None
 
     def prepare_cpu_weight(self) -> int:
         """Keep the canonical parameter in the FP32 dtype used by routing.
@@ -167,6 +169,12 @@ class MiniCPM5Gate(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
         x, weight = hidden_states.float(), self.weight.float()
+        if (
+            self.ordered_projection is not None
+            and x.shape[0] == 1
+            and x.is_contiguous()
+        ):
+            return self.ordered_projection(x, weight), None
         if 1 < x.shape[0] <= self.stable_max_rows:
             # FP32 GEMM and GEMV can differ by a few ULPs. Routing weights can
             # turn those into BF16 rounding differences and diverging KV states
@@ -463,6 +471,25 @@ class MiniCPM5MoEForCausalLM(
             self._cpu_decode_graph = torch.compile(
                 self._forward_model, backend="eager", fullgraph=True, dynamic=False
             )
+
+        if os.environ.get("FL_MINICPM5_CPU_ORDERED_ROUTER") == "1":
+            if (
+                self._cpu_decode_graph is None
+                or platform.system() != "Linux"
+                or platform.machine() != "aarch64"
+                or config.hidden_size != 2048
+                or config.n_routed_experts != 160
+            ):
+                raise ValueError(
+                    "Ordered router requires the Linux Arm MiniCPM5-15B CPU decode graph"
+                )
+            from vllm_fl.ops.arm_operator_backend import flaggems_ops
+
+            project = flaggems_ops("w4a8_g32").router_gemv_ordered
+            for layer in self.model.layers:
+                gate = getattr(getattr(layer, "mlp", None), "gate", None)
+                if isinstance(gate, MiniCPM5Gate):
+                    gate.ordered_projection = project
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

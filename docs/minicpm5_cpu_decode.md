@@ -52,6 +52,16 @@ sigmoid scores for the selected IDs before normalization and scaling. This
 avoids creating a group mask that would select the entire expert set.
 The FP32 projection and expert matrix kernels are unchanged by this selection.
 
+On the validated CIX P1 Linux arm64 build, optionally set
+`FL_MINICPM5_CPU_ORDERED_ROUTER=1` together with the decode graph. This
+requires the FlagGems G32 library containing `router_gemv_ordered.raw`
+and the matching fake-kernel registration. The kernel splits the 160 output
+experts across the current Torch thread count and sums each row's 2048
+products in ascending K order. It reads the existing FP32 router weights.
+The operator is selected only for single-row contiguous inputs. Keep the
+default PyTorch projection on M5 Pro. Recheck numeric equivalence when
+changing the CPU or the PyTorch/BLAS build.
+
 Do not substitute `backend="inductor"` and assume identical BF16 execution.
 In the tested Torch 2.11 CPU environment, fused RMSNorm, sigmoid/multiply and
 SiLU/multiply differed from eager intermediate-rounding behavior even with
