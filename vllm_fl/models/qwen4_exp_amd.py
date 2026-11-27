@@ -508,9 +508,19 @@ def _patch_hc_upmix(m) -> None:
     if os.environ.get("VLLM_FL_QWEN4_HC_NORM", "1") == "1":
         # combine + grouped RMSNorm with streams fastest (FlagGems-vllm; same
         # math, 16K tokens 5.0 -> 4.0 ms); used by prefill and decode.
+        import torch as _torch
+
         from flaggems_vllm.ops.qwen4_hc_norm import hc_combine_norm as fg_hc_norm
 
-        m.hc_combine_norm = fg_hc_norm
+        orig_norm = m.hc_combine_norm
+
+        def hc_combine_norm(*args):
+            # under torch.compile keep vLLM's registered custom op
+            if _torch.compiler.is_compiling():
+                return orig_norm(*args)
+            return fg_hc_norm(*args)
+
+        m.hc_combine_norm = hc_combine_norm
     if os.environ.get("VLLM_FL_QWEN4_HC_UPMIX", "1") != "1":
         return
     import torch
@@ -520,8 +530,14 @@ def _patch_hc_upmix(m) -> None:
     cls = m.GatedResidual
     orig_mix, orig_cm = cls.mix, cls.combine_and_mix
 
-    def fused_ok(x):
-        return x.shape[0] >= 64 and not torch.cuda.is_current_stream_capturing()
+    def fused_ok(x, self=None):
+        # eager prefill only: under torch.compile the shape test would be fixed at
+        # trace time, so compiled graphs keep vLLM's path
+        if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+            return False
+        if self is not None and (self.lora_rank % 32 or self.hidden_size % 64):
+            return False  # hc_up_gate_mix tiles (BK=32, BN=64)
+        return x.shape[0] >= 64
 
     def finish(self, xn):
         from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
@@ -535,7 +551,7 @@ def _patch_hc_upmix(m) -> None:
         return hc_up_gate_mix(lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
 
     def mix(self, hidden_states):
-        if not fused_ok(hidden_states):
+        if not fused_ok(hidden_states, self):
             return orig_mix(self, hidden_states)
         xn = m.grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight,
                                      self.config.rms_norm_eps, self.hc_count)
@@ -543,7 +559,7 @@ def _patch_hc_upmix(m) -> None:
         return hidden_states, block_input, injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
-        if not fused_ok(hidden_states):
+        if not fused_ok(hidden_states, self):
             return orig_cm(self, hidden_states, prev_block_output, prev_injection)
         hidden_states, xn = m.hc_combine_norm(hidden_states, prev_block_output, prev_injection,
                                               self.hc_norm.weight, self.config.rms_norm_eps,
