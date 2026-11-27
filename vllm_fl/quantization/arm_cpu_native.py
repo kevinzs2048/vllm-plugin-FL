@@ -33,7 +33,6 @@ def prepare_g32(kernel, layer):
     ):
         return False
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
-
     from vllm_fl.ops.arm_operator_backend import flaggems_ops
 
     weight = getattr(layer, kernel.w_q_name).detach()
@@ -72,7 +71,8 @@ def prepare_g32(kernel, layer):
 
 def apply_g32(kernel, layer, x, bias):
     operators, n, k, split = kernel._fl_arm_g32
-    workers = torch.get_num_threads()
+    # Compiled graphs resolve phase threads in the operator at execution time.
+    workers = 0 if torch.compiler.is_compiling() else torch.get_num_threads()
     sme_workers = int(
         os.environ.get(
             "FL_ARM_SME_THREADS", os.environ.get("MINICPM_SME_THREADS", "-1")

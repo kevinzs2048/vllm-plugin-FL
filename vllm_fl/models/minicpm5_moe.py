@@ -6,9 +6,17 @@ Reuses upstream vLLM attention, fused MoE, and quantized Linear kernels.
 The checkpoint uses GQA with head-interleaved query/output gates, no QK
 normalization, full RoPE, and FP32 sigmoid/noaux_tc routing,
 matching the team SGLang implementation.
+
+FL_MINICPM5_CPU_DECODE_GRAPH=1 optionally captures only the single-token
+CPU forward with torch.compile(backend="eager"). This removes module/control
+dispatch while retaining the original ATen and TLE Raw arithmetic, rather than
+Inductor's BF16 fusion. It requires quantized, single-sequence, non-speculative
+execution with vLLM enforce_eager=True. G32 leaves must support workers=0 so
+each call resolves the current phase thread count inside the operator.
 """
 
 import copy
+import os
 from collections.abc import Iterable
 from itertools import islice
 
@@ -434,6 +442,27 @@ class MiniCPM5MoEForCausalLM(
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        self._cpu_decode_graph = None
+        decode_graph = os.environ.get("FL_MINICPM5_CPU_DECODE_GRAPH", "0")
+        if decode_graph not in {"0", "1"}:
+            raise ValueError("FL_MINICPM5_CPU_DECODE_GRAPH must be 0 or 1")
+        if decode_graph == "1":
+            if (
+                not current_platform.is_cpu()
+                or not vllm_config.model_config.enforce_eager
+                or vllm_config.quant_config is None
+                or vllm_config.speculative_config is not None
+                or vllm_config.scheduler_config.max_num_seqs != 1
+            ):
+                raise ValueError(
+                    "CPU decode graph requires quantized CPU, eager vLLM, "
+                    "one sequence and no speculative decoding"
+                )
+            # Capture module/control overhead without Inductor's BF16 fusion
+            # changes. Parameters stay live graph inputs; weights are not copied.
+            self._cpu_decode_graph = torch.compile(
+                self._forward_model, backend="eager", fullgraph=True, dynamic=False
+            )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -445,6 +474,22 @@ class MiniCPM5MoEForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if (
+            self._cpu_decode_graph is not None
+            and input_ids is not None
+            and input_ids.numel() == 1
+            and inputs_embeds is None
+        ):
+            return self._cpu_decode_graph(
+                input_ids, positions, intermediate_tensors, inputs_embeds
+            )
+        return self._forward_model(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+
+    def _forward_model(
+        self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
+    ):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

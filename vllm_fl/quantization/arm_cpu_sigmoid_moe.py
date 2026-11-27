@@ -13,6 +13,14 @@ from vllm.model_executor.layers.fused_moe.experts.cpu_int4_moe import CPUExperts
 
 
 class ArmSigmoidW4A8Experts(CPUExpertsInt4):
+    def __init__(self, moe_config, quant_config):
+        super().__init__(moe_config, quant_config)
+        from vllm_fl.ops.arm_operator_backend import flaggems_ops
+
+        operations = flaggems_ops("w4a8_g32")
+        self._decode = operations.moe_decode
+        self._prefill = operations.moe_prefill
+
     @staticmethod
     def _supports_quant_scheme(weight_key, activation_key):
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -42,7 +50,6 @@ class ArmSigmoidW4A8Experts(CPUExpertsInt4):
         topk_group=None,
     ):
         from vllm.model_executor.layers.fused_moe.cpu_fused_moe import select_experts
-        from vllm_fl.ops.arm_operator_backend import flaggems_ops
 
         if (
             expert_map is not None
@@ -73,15 +80,11 @@ class ArmSigmoidW4A8Experts(CPUExpertsInt4):
         h = self.moe_config.hidden_dim
         inter = self.moe_config.intermediate_size_per_partition
         if x.shape[0] == 1:
-            result = flaggems_ops("w4a8_g32").moe_decode(
-                x, ids, gates, w1, w2, h, inter, 32
-            )
+            result = self._decode(x, ids, gates, w1, w2, h, inter, 32)
         else:
             # Keep the installed expert GEMMs, but fuse output weighting and
             # ordered reduction to avoid the full weighted-output temporary.
-            result = flaggems_ops("w4a8_g32").moe_prefill(
-                x, ids, gates, w1, w2, h, inter, 32
-            )
+            result = self._prefill(x, ids, gates, w1, w2, h, inter, 32)
         return result.to(hidden_states.dtype)
 
 

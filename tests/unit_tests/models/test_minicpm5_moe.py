@@ -103,6 +103,21 @@ class TestMiniCPM5MoEConfig(unittest.TestCase):
 
 
 class TestMiniCPM5Gate(unittest.TestCase):
+    def test_eager_graph_keeps_live_fp32_router_parameters(self):
+        generator = torch.Generator().manual_seed(271127)
+        weight = nn.Parameter(torch.randn(16, 64, generator=generator).bfloat16())
+        gate = MiniCPM5Gate(weight, nn.Parameter(torch.zeros(16)))
+        gate.prepare_cpu_weight()
+        hidden = torch.randn(1, 64, generator=generator).bfloat16()
+        graph = torch.compile(gate, backend="eager", fullgraph=True, dynamic=False)
+        before = graph(hidden)[0]
+        torch.testing.assert_close(before, gate(hidden)[0], rtol=0, atol=0)
+        with torch.no_grad():
+            weight.add_(0.25)
+        after = graph(hidden)[0]
+        self.assertFalse(torch.equal(before, after))
+        torch.testing.assert_close(after, gate(hidden)[0], rtol=0, atol=0)
+
     def test_cpu_preparation_preserves_parameter_results_and_checkpoint_reload(self):
         from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
@@ -207,7 +222,12 @@ class TestArmSigmoidW4A8(unittest.TestCase):
             + 0.005
         ).bfloat16()
         p13, p2, *_ = convert_to_w4a8_int8_moe_format(w13, w2, s13, s2, 32)
+        from vllm_fl.ops.arm_operator_backend import flaggems_ops
+
+        operations = flaggems_ops("w4a8_g32")
         backend = SimpleNamespace(
+            _decode=operations.moe_decode,
+            _prefill=operations.moe_prefill,
             quant_config=SimpleNamespace(block_shape=[1, 32]),
             moe_config=SimpleNamespace(
                 experts_per_token=top,
