@@ -62,18 +62,29 @@ class ArmSigmoidW4A8Experts(CPUExpertsInt4):
             or e_score_correction_bias is None
         ):
             raise ValueError("Unsupported Arm sigmoid W4A8 routing contract")
-        gates, ids = select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            top_k=self.moe_config.experts_per_token,
-            use_grouped_topk=True,
-            renormalize=True,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            scoring_func="sigmoid",
-            routed_scaling_factor=routed_scaling_factor or 1.0,
-            e_score_correction_bias=e_score_correction_bias,
-        )
+        if hidden_states.shape[0] == 1 and num_expert_group == topk_group == 1:
+            # Selecting the sole group keeps every expert. Bias affects IDs only.
+            scores = router_logits.sigmoid()
+            ids = (scores + e_score_correction_bias).topk(
+                self.moe_config.experts_per_token, dim=-1, sorted=False
+            ).indices
+            gates = scores.gather(1, ids)
+            gates = gates / gates.sum(dim=-1, keepdim=True)
+            if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
+                gates = gates * (routed_scaling_factor or 1.0)
+        else:
+            gates, ids = select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                top_k=self.moe_config.experts_per_token,
+                use_grouped_topk=True,
+                renormalize=True,
+                topk_group=topk_group,
+                num_expert_group=num_expert_group,
+                scoring_func="sigmoid",
+                routed_scaling_factor=routed_scaling_factor or 1.0,
+                e_score_correction_bias=e_score_correction_bias,
+            )
         x = hidden_states.float().contiguous()
         ids = ids.long().contiguous()
         gates = gates.float().contiguous()

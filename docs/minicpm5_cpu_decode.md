@@ -32,6 +32,26 @@ freezing a prefill thread count into decode. Existing phase-thread and CPU
 affinity settings still apply. The MoE implementation resolves its TLE Raw
 operator handles during construction, before graph capture.
 
+For batch-one PP512/TG128, use the phase worker to configure PyTorch and
+OpenMP together. On the tested M5 Pro the repeatable decode setting was
+4 threads with 16 threads for prefill. On the CIX P1 the tested profile
+uses 8 for both phases on CPUs 0,1,6,7,8,9,10,11. Set these variables in
+the final service environment and add
+`--worker-cls vllm_fl.worker.cpu_phase_worker.CPUPhaseWorker` to the launch:
+
+```sh
+# M5 Pro
+export FL_CPU_PREFILL_THREADS=16 FL_CPU_DECODE_THREADS=4
+# CIX P1: use the following values instead.
+# export FL_CPU_PREFILL_THREADS=8 FL_CPU_DECODE_THREADS=8
+```
+
+For single-token routing with one expert group, the plugin selects Top-K
+directly from the bias-adjusted FP32 sigmoid scores. It gathers the original
+sigmoid scores for the selected IDs before normalization and scaling. This
+avoids creating a group mask that would select the entire expert set.
+The FP32 projection and expert matrix kernels are unchanged by this selection.
+
 Do not substitute `backend="inductor"` and assume identical BF16 execution.
 In the tested Torch 2.11 CPU environment, fused RMSNorm, sigmoid/multiply and
 SiLU/multiply differed from eager intermediate-rounding behavior even with
