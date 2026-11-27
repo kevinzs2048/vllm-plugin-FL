@@ -104,6 +104,12 @@ class MiniCPM5Attention(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.attn",
         )
+        from vllm.platforms import current_platform
+
+        if current_platform.is_cpu():
+            from vllm_fl.attention.cpu import enable_inline_cpu_kv_update
+
+            enable_inline_cpu_kv_update(self.attn)
 
     def forward(self, positions, hidden_states):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -135,6 +141,21 @@ class MiniCPM5Gate(nn.Module):
         self.weight = weight
         self.e_score_correction_bias = correction_bias
         self.stable_max_rows = stable_max_rows
+
+    def prepare_cpu_weight(self) -> int:
+        """Keep the canonical parameter in the FP32 dtype used by routing.
+
+        This preserves parameter identity and reloads; there is no stale
+        secondary weight cache. The return value is the extra resident bytes.
+        """
+        if self.weight.device.type != "cpu" or self.weight.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            return 0
+        old_bytes = self.weight.numel() * self.weight.element_size()
+        self.weight.data = self.weight.data.float()
+        return self.weight.numel() * self.weight.element_size() - old_bytes
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
         x, weight = hidden_states.float(), self.weight.float()
@@ -381,6 +402,11 @@ class MiniCPM5MoEForCausalLM(
         config = vllm_config.model_config.hf_config
         self.config = config
         from vllm import _custom_ops
+        from vllm.platforms import current_platform
+
+        self._prepare_cpu_router_weights = (
+            current_platform.is_cpu() and vllm_config.model_config.enforce_eager
+        )
 
         self._stable_lm_head_rows = (
             16
@@ -454,6 +480,16 @@ class MiniCPM5MoEForCausalLM(
         if stream is not None:
             loaded.update(stream.loaded_names)
             self.streamed_loading_report = stream.report
+        if self._prepare_cpu_router_weights:
+            gates = (
+                getattr(getattr(layer, "mlp", None), "gate", None)
+                for layer in self.model.layers
+            )
+            self.cpu_router_preparation_extra_bytes = sum(
+                gate.prepare_cpu_weight()
+                for gate in gates
+                if isinstance(gate, MiniCPM5Gate)
+            )
         return loaded
 
     def get_expert_mapping(self):

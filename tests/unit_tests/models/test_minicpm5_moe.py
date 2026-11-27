@@ -103,6 +103,29 @@ class TestMiniCPM5MoEConfig(unittest.TestCase):
 
 
 class TestMiniCPM5Gate(unittest.TestCase):
+    def test_cpu_preparation_preserves_parameter_results_and_checkpoint_reload(self):
+        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+        generator = torch.Generator().manual_seed(27160)
+        weight = nn.Parameter(torch.randn(160, 2048, generator=generator).bfloat16())
+        gate = MiniCPM5Gate(weight, nn.Parameter(torch.zeros(160)))
+        hidden = torch.randn(4, 2048, generator=generator).bfloat16()
+        expected = gate(hidden)[0]
+        self.assertEqual(gate.prepare_cpu_weight(), 160 * 2048 * 2)
+        self.assertIs(gate.weight, weight)
+        self.assertEqual(gate.weight.dtype, torch.float32)
+        torch.testing.assert_close(gate(hidden)[0], expected, rtol=0, atol=0)
+        self.assertEqual(gate.prepare_cpu_weight(), 0)
+        replacement = torch.randn(160, 2048, generator=generator).bfloat16()
+        with torch.no_grad():
+            default_weight_loader(weight, replacement)
+        torch.testing.assert_close(
+            gate(hidden)[0],
+            torch.nn.functional.linear(hidden.float(), replacement.float()),
+            rtol=0,
+            atol=0,
+        )
+
     def test_bf16_parameters_produce_fp32_logits_without_early_rounding(self):
         weight = nn.Parameter(torch.ones(1, 2, dtype=torch.bfloat16))
         correction_bias = nn.Parameter(torch.zeros(1, dtype=torch.float32))
@@ -235,6 +258,131 @@ class TestArmSigmoidW4A8(unittest.TestCase):
                     routed_scaling_factor=1.0,
                 )
                 torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+class TestMiniCPM5CPUCacheUpdates(unittest.TestCase):
+    def test_prefill_decode_and_recycled_pages_write_once_with_equal_cache(self):
+        from unittest.mock import patch
+
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cpu():
+            self.skipTest("requires the native CPU attention backend")
+
+        from vllm import _custom_ops as ops
+        from vllm.config import (
+            CacheConfig,
+            ModelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.forward_context import set_forward_context
+        from vllm.model_executor.layers.attention import Attention
+        from vllm.v1.attention.backends.cpu_attn import (
+            CPUAttentionBackend,
+            CPUAttentionMetadata,
+        )
+        from vllm_fl.attention.cpu import enable_inline_cpu_kv_update
+
+        tiny = {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "vocab_size": 128,
+            "max_position_embeddings": 128,
+        }
+        generator = torch.Generator().manual_seed(2701)
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "config.json").write_text(json.dumps(tiny))
+            config = VllmConfig(
+                model_config=ModelConfig(
+                    model=directory,
+                    dtype="bfloat16",
+                    max_model_len=128,
+                    generation_config="vllm",
+                    skip_tokenizer_init=True,
+                    enforce_eager=True,
+                ),
+                cache_config=CacheConfig(block_size=32),
+            )
+            with set_current_vllm_config(config):
+                attention = Attention(
+                    2,
+                    64,
+                    64**-0.5,
+                    num_kv_heads=1,
+                    cache_config=config.cache_config,
+                    prefix="layers.0.attn",
+                )
+                cache = torch.zeros(3, 1, 32, 128, dtype=torch.bfloat16)
+                original_cache, candidate_cache = cache.clone(), cache.clone()
+                # Chunked prefill, single decode, second chunk, then a fresh
+                # request reusing the same physical cache block.
+                for start, count in ((0, 3), (3, 1), (4, 2), (0, 2)):
+                    with self.subTest(start=start, count=count):
+                        query = torch.randn(count, 128, generator=generator).bfloat16()
+                        key = torch.randn(count, 64, generator=generator).bfloat16()
+                        value = torch.randn(count, 64, generator=generator).bfloat16()
+                        slots = torch.arange(
+                            64 + start, 64 + start + count, dtype=torch.int64
+                        )
+                        query_starts = torch.tensor([0, count], dtype=torch.int32)
+                        seq_lens = torch.tensor([start + count], dtype=torch.int32)
+                        scheduler = ops.cpu_attn_get_scheduler_metadata(
+                            num_reqs=1,
+                            num_heads=2,
+                            num_kv_heads=1,
+                            head_dim=64,
+                            seq_lens=seq_lens,
+                            dtype=torch.bfloat16,
+                            query_start_loc=query_starts,
+                            causal=True,
+                            sliding_window_size=-1,
+                            isa=attention.impl.isa,
+                            enable_kv_split=False,
+                        )
+                        metadata = CPUAttentionMetadata(
+                            num_actual_tokens=count,
+                            max_query_len=count,
+                            query_start_loc=query_starts,
+                            max_seq_len=start + count,
+                            seq_lens=seq_lens,
+                            block_table=torch.tensor([[2]], dtype=torch.int32),
+                            slot_mapping=slots,
+                            scheduler_metadata=scheduler,
+                        )
+                        outputs = []
+                        for inline, buffer in (
+                            (False, original_cache),
+                            (True, candidate_cache),
+                        ):
+                            attention.attn_backend = CPUAttentionBackend
+                            if inline:
+                                self.assertTrue(enable_inline_cpu_kv_update(attention))
+                            attention.kv_cache = buffer
+                            with patch.object(
+                                ops,
+                                "cpu_attn_reshape_and_cache",
+                                wraps=ops.cpu_attn_reshape_and_cache,
+                            ) as write:
+                                with set_forward_context(
+                                    {"layers.0.attn": metadata},
+                                    config,
+                                    num_tokens=count,
+                                    slot_mapping={"layers.0.attn": slots},
+                                ), torch.inference_mode():
+                                    outputs.append(attention(query, key, value))
+                                self.assertEqual(write.call_count, 1 if inline else 2)
+                        torch.testing.assert_close(
+                            outputs[0], outputs[1], rtol=0, atol=0
+                        )
+                        torch.testing.assert_close(
+                            original_cache, candidate_cache, rtol=0, atol=0
+                        )
 
 
 class TestMiniCPM5OneDNNHead(unittest.TestCase):
