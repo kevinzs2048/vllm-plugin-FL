@@ -141,12 +141,26 @@ def test_w8a8_linear_policy_disable_falls_back_to_native_candidate(monkeypatch):
     assert "disabled by policy" in reason
 
 
+def _install_fake_w8a8_gemm(monkeypatch, fn):
+    # the int8 GEMM lives in flag_gems.fused.w8a8_gemm (flag_gems.scaled_mm is
+    # FP8-only since FlagGems #6614)
+    flag_gems = ModuleType("flag_gems")
+    fused = ModuleType("flag_gems.fused")
+    w8a8_gemm = ModuleType("flag_gems.fused.w8a8_gemm")
+    w8a8_gemm.w8a8_scaled_mm = fn
+    fused.w8a8_gemm = w8a8_gemm
+    flag_gems.fused = fused
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    monkeypatch.setitem(sys.modules, "flag_gems.fused", fused)
+    monkeypatch.setitem(sys.modules, "flag_gems.fused.w8a8_gemm", w8a8_gemm)
+
+
 def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
     calls = []
     x = torch.ones((2, 4), dtype=torch.bfloat16)
     x_q = torch.ones((2, 4), dtype=torch.int8)
     x_scale = torch.full((2, 1), 0.25, dtype=torch.float32)
-    weight = torch.ones((4, 3), dtype=torch.int8)
+    weight = torch.ones((3, 4), dtype=torch.int8)  # [N, K]
     weight_scale = torch.ones(3, dtype=torch.float32)
     expected = torch.full((2, 3), 2, dtype=torch.bfloat16)
 
@@ -155,14 +169,12 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
         "_dynamic_per_token_quant_int8",
         lambda value: (x_q, x_scale),
     )
-    flag_gems = ModuleType("flag_gems")
 
     def fake_scaled_mm(*args, **kwargs):
         calls.append((args, kwargs))
         return expected
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    _install_fake_w8a8_gemm(monkeypatch, fake_scaled_mm)
 
     kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
     kernel.layer_param_names = [
@@ -245,9 +257,9 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     ]
     kernel.process_weights_after_loading(layer)
 
-    assert layer.weight.shape == (4, 3)
-    assert layer.weight.stride() == (3, 1)
-    assert torch.equal(layer.weight, checkpoint_weight.t().contiguous())
+    assert layer.weight.shape == (3, 4)  # checkpoint [N, K], K contiguous
+    assert layer.weight.stride() == (4, 1)
+    assert torch.equal(layer.weight, checkpoint_weight)
     assert layer.weight_scale.shape == (3,)
     assert layer.weight_scale.dtype == torch.float32
     assert torch.equal(layer.weight_scale, checkpoint_scale.reshape(-1))
@@ -257,7 +269,6 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
         "_dynamic_per_token_quant_int8",
         dynamic_per_token_quant_int8,
     )
-    flag_gems = ModuleType("flag_gems")
 
     def fake_scaled_mm(
         x_q,
@@ -270,16 +281,15 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     ):
         assert x_q.shape == (2, 4)
         assert x_scale.shape == (2, 1)
-        assert weight.shape == (4, 3)
+        assert weight.shape == (3, 4)
         assert weight_scale.shape == (3,)
-        accumulator = x_q.to(torch.int32) @ weight.to(torch.int32)
+        accumulator = x_q.to(torch.int32) @ weight.to(torch.int32).t()
         output = accumulator.to(torch.float32) * x_scale * weight_scale.reshape(1, -1)
         if bias is not None:
             output += bias.reshape(1, -1)
         return output.to(out_dtype)
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    _install_fake_w8a8_gemm(monkeypatch, fake_scaled_mm)
 
     actual = kernel.apply_weights(layer, x, bias)
 

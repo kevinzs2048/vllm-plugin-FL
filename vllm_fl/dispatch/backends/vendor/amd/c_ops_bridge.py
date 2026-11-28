@@ -410,6 +410,75 @@ def _fadd_rms_supported(x, x_residual, weight, epsilon, variance_size=None) -> b
     return variance_size is None
 
 
+def _gems_rms_norm_eager(x, weight, epsilon):
+    import flag_gems
+
+    if weight is None:
+        weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+    return flag_gems.rms_norm(x, [x.shape[-1]], weight, epsilon)
+
+
+def _gems_fused_add_rms_norm_eager(x, x_residual, weight, epsilon):
+    from flaggems_vllm import fused_add_rms_norm
+
+    if weight is None:
+        weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+    return fused_add_rms_norm(x, x_residual, [x.shape[-1]], weight, epsilon)
+
+
+_IR_TRACE_OPS = False
+
+
+def _define_ir_trace_ops() -> None:
+    """Opaque functional wrappers for tracing (torch.compile, Inductor pattern
+    building). The Triton launchers read data pointers, so they must not run
+    on FakeTensors / proxies."""
+    global _IR_TRACE_OPS, _IR_TRACE_LIB
+    if _IR_TRACE_OPS:
+        return
+    lib = torch.library.Library("vllm_fl_amd_ir", "DEF")
+    lib.define("rms_norm(Tensor x, Tensor? weight, float epsilon) -> Tensor")
+    # in place like vLLM's _C op (the IR layer already copies the activations)
+    lib.define(
+        "fused_add_rms_norm(Tensor(a!) x, Tensor(b!) residual, Tensor? weight,"
+        " float epsilon) -> ()"
+    )
+
+    @torch.library.impl(lib, "rms_norm", "CompositeExplicitAutograd")
+    def _rms_impl(x, weight, epsilon):
+        return _gems_rms_norm_eager(x, weight, epsilon)
+
+    @torch.library.register_fake("vllm_fl_amd_ir::rms_norm")
+    def _rms_fake(x, weight, epsilon):
+        return torch.empty_like(x)
+
+    @torch.library.impl(lib, "fused_add_rms_norm", "CompositeExplicitAutograd")
+    def _fadd_impl(x, residual, weight, epsilon):
+        out, res = _gems_fused_add_rms_norm_eager(x, residual, weight, epsilon)
+        # the kernel works on .contiguous() copies of strided inputs
+        if out.data_ptr() != x.data_ptr():
+            x.copy_(out)
+        if res.data_ptr() != residual.data_ptr():
+            residual.copy_(res)
+
+    @torch.library.register_fake("vllm_fl_amd_ir::fused_add_rms_norm")
+    def _fadd_fake(x, residual, weight, epsilon):
+        return None
+
+    _IR_TRACE_LIB = lib
+    _IR_TRACE_OPS = True
+
+
+def _ir_tracing(x: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    from torch._subclasses.fake_tensor import FakeTensor, maybe_get_fake_mode
+
+    return isinstance(x, FakeTensor) or maybe_get_fake_mode(x) is not None or (
+        torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY) is not None
+    )
+
+
 def register_flaggems_ir_impls() -> bool:
     """Register FlagGems implementations for vLLM IR norm ops (idempotent).
 
@@ -424,6 +493,7 @@ def register_flaggems_ir_impls() -> bool:
         from vllm import ir
     except Exception:
         return False
+    _define_ir_trace_ops()
 
     @ir.ops.rms_norm.register_impl(IR_PROVIDER, supports_args=_rms_supported)
     def _gems_ir_rms_norm(
@@ -433,11 +503,9 @@ def register_flaggems_ir_impls() -> bool:
         variance_size: int | None = None,
     ) -> torch.Tensor:
         _count("ir::rms_norm")
-        import flag_gems
-
-        if weight is None:
-            weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
-        return flag_gems.rms_norm(x, [x.shape[-1]], weight, epsilon)
+        if _ir_tracing(x):
+            return torch.ops.vllm_fl_amd_ir.rms_norm(x, weight, epsilon)
+        return _gems_rms_norm_eager(x, weight, epsilon)
 
     @ir.ops.fused_add_rms_norm.register_impl(
         IR_PROVIDER, supports_args=_fadd_rms_supported, inplace=True
@@ -450,11 +518,10 @@ def register_flaggems_ir_impls() -> bool:
         variance_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _count("ir::fused_add_rms_norm")
-        from flaggems_vllm import fused_add_rms_norm
-
-        if weight is None:
-            weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
-        return fused_add_rms_norm(x, x_residual, [x.shape[-1]], weight, epsilon)
+        if _ir_tracing(x):
+            torch.ops.vllm_fl_amd_ir.fused_add_rms_norm(x, x_residual, weight, epsilon)
+            return x, x_residual
+        return _gems_fused_add_rms_norm_eager(x, x_residual, weight, epsilon)
 
     _IR_REGISTERED = True
     logger.info("Registered FlagGems provider for vLLM IR rms_norm/fused_add_rms_norm")

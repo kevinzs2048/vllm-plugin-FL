@@ -501,6 +501,50 @@ def _patch_qsa_indexer(m) -> None:
     m.qsa_mqa_paged = qsa_mqa_paged
 
 
+_HC_LIB = None
+
+
+def _hc_compile_ops():
+    """Opaque FlagGems-vllm HC ops for torch.compile (Dynamo cannot trace the
+    Triton launchers). Shapes are decided at run time inside the op."""
+    import torch
+
+    global _HC_LIB
+    if _HC_LIB is not None:
+        return torch.ops.vllm_fl_qwen4
+    lib = torch.library.Library("vllm_fl_qwen4", "DEF")
+    lib.define("hc_combine_norm(Tensor residual, Tensor block_output, Tensor injection_logits,"
+               " Tensor norm_weight, float eps, int hc_count) -> (Tensor, Tensor)")
+    lib.define("hc_up_gate_mix(Tensor lora, Tensor weight, Tensor xn, int hc_count) -> Tensor")
+
+    @torch.library.impl(lib, "hc_combine_norm", "CompositeExplicitAutograd")
+    def _norm(residual, block_output, injection_logits, norm_weight, eps, hc_count):
+        from flaggems_vllm.ops.qwen4_hc_norm import hc_combine_norm
+        return hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps,
+                               hc_count)
+
+    @torch.library.register_fake("vllm_fl_qwen4::hc_combine_norm")
+    def _norm_fake(residual, block_output, injection_logits, norm_weight, eps, hc_count):
+        return residual.new_empty(residual.shape), residual.new_empty(residual.shape)
+
+    @torch.library.impl(lib, "hc_up_gate_mix", "CompositeExplicitAutograd")
+    def _upmix(lora, weight, xn, hc_count):
+        # decode-sized batches: vLLM's linear + gate mix (faster below 64 rows,
+        # and what the eager / CUDA-graph decode path runs)
+        if lora.shape[0] < 64:
+            from vllm.models.qwen4_exp.amd.ops.hc import _hc_gate_mix
+            return _hc_gate_mix(xn, torch.nn.functional.linear(lora, weight), hc_count)
+        from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
+        return hc_up_gate_mix(lora, weight, xn, hc_count)
+
+    @torch.library.register_fake("vllm_fl_qwen4::hc_up_gate_mix")
+    def _upmix_fake(lora, weight, xn, hc_count):
+        return xn.new_empty((xn.shape[0], xn.shape[1] // hc_count))
+
+    _HC_LIB = lib
+    return torch.ops.vllm_fl_qwen4
+
+
 @_on_import("vllm.models.qwen4_exp.amd.hyperconnection")
 def _patch_hc_upmix(m) -> None:
     # Prefill: fuse the HC up-projection with the gate mix (FlagGems-vllm) so the
@@ -512,12 +556,12 @@ def _patch_hc_upmix(m) -> None:
 
         from flaggems_vllm.ops.qwen4_hc_norm import hc_combine_norm as fg_hc_norm
 
-        orig_norm = m.hc_combine_norm
+        _hc_compile_ops()
 
         def hc_combine_norm(*args):
-            # under torch.compile keep vLLM's registered custom op
+            # under torch.compile: same kernel behind an opaque custom op
             if _torch.compiler.is_compiling():
-                return orig_norm(*args)
+                return _torch.ops.vllm_fl_qwen4.hc_combine_norm(*args)
             return fg_hc_norm(*args)
 
         m.hc_combine_norm = hc_combine_norm
@@ -530,13 +574,18 @@ def _patch_hc_upmix(m) -> None:
     cls = m.GatedResidual
     orig_mix, orig_cm = cls.mix, cls.combine_and_mix
 
+    compile_fused = os.environ.get("VLLM_FL_QWEN4_HC_UPMIX_COMPILE", "1") == "1"
+    _hc_compile_ops()
+
     def fused_ok(x, self=None):
-        # eager prefill only: under torch.compile the shape test would be fixed at
-        # trace time, so compiled graphs keep vLLM's path
-        if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
-            return False
         if self is not None and (self.lora_rank % 32 or self.hidden_size % 64):
             return False  # hc_up_gate_mix tiles (BK=32, BN=64)
+        # torch.compile traces one graph for every batch size (a shape test here
+        # would be frozen at trace time): the custom op picks the path per call
+        if torch.compiler.is_compiling():
+            return compile_fused
+        if torch.cuda.is_current_stream_capturing():
+            return False
         return x.shape[0] >= 64
 
     def finish(self, xn):
@@ -548,6 +597,9 @@ def _patch_hc_upmix(m) -> None:
         else:
             lora, injection = self.input_mix_weight_down(xn), None
         lora = hc_silu(lora, self.hc_count)
+        if torch.compiler.is_compiling():
+            return torch.ops.vllm_fl_qwen4.hc_up_gate_mix(
+                lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
         return hc_up_gate_mix(lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
 
     def mix(self, hidden_states):

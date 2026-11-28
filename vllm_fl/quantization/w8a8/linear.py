@@ -34,6 +34,38 @@ FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
 
 
+def _w8a8_linear_eager(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    from flag_gems.fused.w8a8_gemm import w8a8_scaled_mm
+
+    x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
+    return w8a8_scaled_mm(
+        x_q, weight, x_scale, weight_scale, bias=bias, out_dtype=x_2d.dtype
+    )
+
+
+# Under torch.compile the quant + GEMM pair is one opaque op: Dynamo cannot
+# trace the Triton launchers (FlagGems-vllm libentry, FlagGems autotuner).
+_w8a8_lib = torch.library.Library("vllm_fl_w8a8", "DEF")
+_w8a8_lib.define(
+    "linear(Tensor x, Tensor weight, Tensor weight_scale, Tensor? bias) -> Tensor"
+)
+
+
+@torch.library.impl(_w8a8_lib, "linear", "CompositeExplicitAutograd")
+def _w8a8_linear_impl(x, weight, weight_scale, bias):
+    return _w8a8_linear_eager(x, weight, weight_scale, bias)
+
+
+@torch.library.register_fake("vllm_fl_w8a8::linear")
+def _w8a8_linear_fake(x, weight, weight_scale, bias):
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
 class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
     """Use FlagGems scaled-mm with the vLLM dynamic-W8A8 contract.
 
@@ -102,20 +134,13 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flag_gems.fused.w8a8_gemm import w8a8_scaled_mm
-
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
         x_2d = x.reshape(-1, original_shape[-1]).contiguous()
-        x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
-        output = w8a8_scaled_mm(
-            x_q,
-            weight,
-            x_scale,
-            weight_scale,
-            bias=bias,
-            out_dtype=x.dtype,
-        )
+        if torch.compiler.is_compiling():
+            output = torch.ops.vllm_fl_w8a8.linear(x_2d, weight, weight_scale, bias)
+        else:
+            output = _w8a8_linear_eager(x_2d, weight, weight_scale, bias)
         return output.reshape(*original_shape[:-1], weight.shape[0])
 
 
