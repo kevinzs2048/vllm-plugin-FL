@@ -50,8 +50,9 @@ _SUB_MAP = {"qwen4_moe_text": "qwen4_exp_text", "qwen4_moe_vision": "qwen4_exp_v
 
 
 def _on_import(name):
+    # Several patches may target one module; they run in definition order.
     def deco(fn):
-        _HOOKS[name] = fn
+        _HOOKS.setdefault(name, []).append(fn)
         return fn
 
     return deco
@@ -72,9 +73,10 @@ class _Finder(importlib.abc.MetaPathFinder):
             return spec
         orig_exec = spec.loader.exec_module
 
-        def exec_module(module, _orig=orig_exec, _hook=_HOOKS[fullname]):
+        def exec_module(module, _orig=orig_exec, _hooks=tuple(_HOOKS[fullname])):
             _orig(module)
-            _hook(module)
+            for hook in _hooks:
+                hook(module)
 
         spec.loader.exec_module = exec_module
         return spec
@@ -479,6 +481,19 @@ def _patch_qsa_tiles(m) -> None:
 
 
 @_on_import("vllm.models.qwen4_exp.amd.ops.qsa")
+def _patch_qsa_decode(m) -> None:
+    # Sparse attention outside the union prefill path (decode, CUDA-graph capture,
+    # fallbacks) on FlagGems-vllm: vLLM's kernels with BLOCK_M padded to 16 on
+    # gfx11, so FlagTree emits WMMA instead of spilling scalar FMAs
+    # (decode 1 row: 91 -> 21 us per layer; 8 rows: 451 -> 100 us).
+    if os.environ.get("VLLM_FL_QWEN4_QSA_DECODE", "1") != "1":
+        return
+    from flaggems_vllm.ops.qwen4_qsa_decode import qsa_sparse_paged_attention
+
+    m.qsa_sparse_paged_attention = qsa_sparse_paged_attention
+
+
+@_on_import("vllm.models.qwen4_exp.amd.ops.qsa")
 def _patch_qsa_indexer(m) -> None:
     # Indexer logits for prefill-sized row chunks on tensor cores (FlagGems-vllm);
     # vLLM's kernel is FP32 elementwise and re-reads every key per query row.
@@ -629,8 +644,9 @@ def install() -> None:
         return
     _INSTALLED = True
     _patch_config_loading()
-    for name, hook in _HOOKS.items():
+    for name, hooks in _HOOKS.items():
         module = sys.modules.get(name)
         if module is not None:  # imported before the plugin loaded
-            hook(module)
+            for hook in hooks:
+                hook(module)
     sys.meta_path.insert(0, _Finder())
