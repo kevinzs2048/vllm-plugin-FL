@@ -24,6 +24,26 @@ from vllm.scalar_type import scalar_types
 _SUPPORTED_GROUPS = (32, 64, 128)
 
 
+# Under torch.compile the GEMM is one opaque op: Dynamo cannot trace the
+# FlagGems launcher (logger calls, autotuner).
+_w4a16_lib = torch.library.Library("vllm_fl_w4a16", "DEF")
+_w4a16_lib.define(
+    "linear(Tensor x, Tensor w_q, Tensor w_s, int group_size, Tensor? bias) -> Tensor"
+)
+
+
+@torch.library.impl(_w4a16_lib, "linear", "CompositeExplicitAutograd")
+def _w4a16_linear_impl(x, w_q, w_s, group_size, bias):
+    from flag_gems.fused.w4a16_gemm import w4a16_gemm
+
+    return w4a16_gemm(x, w_q, w_s, group_size, bias)
+
+
+@torch.library.register_fake("vllm_fl_w4a16::linear")
+def _w4a16_linear_fake(x, w_q, w_s, group_size, bias):
+    return x.new_empty((x.shape[0], w_q.shape[0]))
+
+
 class FlagGemsW4A16LinearKernel(MPLinearKernel):
     SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8]
 
@@ -80,7 +100,10 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
             x_2d = x_2d.contiguous()
         if w_s.dtype != x.dtype:  # only if act dtype differs from config
             w_s = w_s.to(x.dtype)
-        y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
+        if torch.compiler.is_compiling():
+            y = torch.ops.vllm_fl_w4a16.linear(x_2d, w_q, w_s, c.group_size, bias)
+        else:
+            y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
         return y.reshape(x.shape[:-1] + (c.partition_weight_shape[1],))
 
 

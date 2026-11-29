@@ -274,6 +274,27 @@ def _counted(name, fn):
     return wrapper
 
 
+def moe_w4a16_tiled_cfg(M: int, K: int, group: int, wide_gpu: bool,
+                        mode: str = "auto") -> dict:
+    """Tile config for the FlagGems W4A16 MoE prefill kernel (tiled_v2).
+
+    The fixed 64x64 / 4w / 1-stage tile was tuned on gfx1150 (reports 8 MPs)
+    with g32 weights. On wide RDNA (gfx1151 reports 20) with g128 weights a
+    128-wide N tile, K=32 and two stages are 13-14% faster per kernel on Qwen4
+    W4A16 with real routing (prefill +2.5-3% at 8K-16K), except the K=2048
+    up-projection below 2048 tokens (half-empty M tiles). With g32 weights
+    (Qwen3.6) the same tile is 4% slower at 8K, so the old tile stays there.
+    Outputs are bit-identical either way. ``mode``: auto | new | old
+    (env VLLM_FL_AMD_MOE_W4_TILE).
+    """
+    if mode == "new" or (mode == "auto" and wide_gpu and group >= 128
+                         and (M >= 2048 or K <= 512)):
+        return {"BLOCK_N": 128, "BLOCK_K": 32, "num_warps": 4,
+                "num_stages": 2, "FAST_DEQ": True}
+    return {"BLOCK_N": 64, "BLOCK_K": 64 if K % 64 == 0 else 32,
+            "num_warps": 4, "num_stages": 1, "FAST_DEQ": True}
+
+
 def install_python_patches() -> None:
     """Replace vLLM's own Triton kernels with FlagGems ones (idempotent)."""
     global _PATCHED
@@ -295,6 +316,9 @@ def install_python_patches() -> None:
 
     tiled = gems_fused_moe.invoke_fused_moe_wna16_triton_kernel
     gemv_max_pairs = int(os.environ.get("VLLM_FL_AMD_MOE_GEMV_MAX_PAIRS", "128"))
+    moe_w4_tile = os.environ.get("VLLM_FL_AMD_MOE_W4_TILE", "auto")
+    wide_gpu = (torch.cuda.is_available() and
+                torch.cuda.get_device_properties(0).multi_processor_count >= 16)
 
     def gems_wna16(A, B, C, B_scale, B_zp, topk_weights, sorted_token_ids,
                    expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
@@ -316,8 +340,8 @@ def install_python_patches() -> None:
                 A, B, C, B_scale, topk_weights, sorted_token_ids, expert_ids,
                 num_tokens_post_padded, mul_routed_weight, top_k,
                 config["BLOCK_SIZE_M"], block_shape[1],
-                {"BLOCK_N": 64, "BLOCK_K": 64 if A.size(1) % 64 == 0 else 32,
-                 "num_warps": 4, "num_stages": 1, "FAST_DEQ": True})
+                moe_w4a16_tiled_cfg(
+                    A.size(0), A.size(1), block_shape[1], wide_gpu, moe_w4_tile))
         _count("py::moe_wna16_tiled")
         return tiled(A, B, C, B_scale, B_zp, topk_weights, sorted_token_ids,
                      expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
