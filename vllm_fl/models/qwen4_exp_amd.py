@@ -58,10 +58,41 @@ def _on_import(name):
     return deco
 
 
+# Hooks whose module was still executing when install() ran (e.g. the vLLM CLI
+# imports vllm.engine.arg_utils -> vllm.config -> current_platform -> this
+# plugin while arg_utils is half-initialised). They run on the next import that
+# passes through _Finder once the module has finished executing.
+_PENDING: list = []
+
+
+def _initializing(module) -> bool:
+    spec = getattr(module, "__spec__", None)
+    return bool(getattr(spec, "_initializing", False))
+
+
+def _run_hooks(module, hooks) -> None:
+    for hook in hooks:
+        try:
+            hook(module)
+        except Exception:  # a model patch must never take the platform down
+            logger.warning("qwen4_exp_amd: hook %s on %s failed", hook.__name__,
+                           module.__name__, exc_info=True)
+
+
+def _flush_pending() -> None:
+    for item in list(_PENDING):
+        module, hooks = item
+        if not _initializing(module):
+            _PENDING.remove(item)
+            _run_hooks(module, hooks)
+
+
 class _Finder(importlib.abc.MetaPathFinder):
     """Run a patch right after the named module executes."""
 
     def find_spec(self, fullname, path, target=None):
+        if _PENDING:
+            _flush_pending()
         if fullname not in _HOOKS:
             return None
         sys.meta_path.remove(self)
@@ -646,7 +677,10 @@ def install() -> None:
     _patch_config_loading()
     for name, hooks in _HOOKS.items():
         module = sys.modules.get(name)
-        if module is not None:  # imported before the plugin loaded
-            for hook in hooks:
-                hook(module)
+        if module is None:
+            continue
+        if _initializing(module):  # still executing: run once it has finished
+            _PENDING.append((module, tuple(hooks)))
+        else:  # imported before the plugin loaded
+            _run_hooks(module, hooks)
     sys.meta_path.insert(0, _Finder())
