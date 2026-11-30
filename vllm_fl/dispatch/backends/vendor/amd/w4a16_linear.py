@@ -1,12 +1,14 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""FlagGems W4A16 (uint4b8, grouped) linear kernel for vLLM's mixed-precision
-linear layer on AMD.
+"""FlagGems W4A16 (uint4b8) and W8A16 (uint8b128), grouped, linear kernel for
+vLLM's mixed-precision linear layer on AMD.
 
 vLLM's ROCm candidates are either HIP (``_rocm_C`` -- absent from the empty
 build) or vLLM's own Triton GEMM.  This kernel keeps the compressed-tensors
 checkpoint layout (``[N, K//8]`` int32, ``[N, K//G]`` scales) and runs the
-FlagGems ``w4a16_gemm`` Triton kernel.
+FlagGems ``w4a16_gemm`` Triton kernel.  8-bit checkpoints (``[N, K//4]``
+int32, +128 bias) are unpacked once at load time to signed int8 ``[N, K]``
+(same bytes) and run the FlagGems ``w8a16_gemm`` kernel.
 """
 
 from __future__ import annotations
@@ -44,8 +46,26 @@ def _w4a16_linear_fake(x, w_q, w_s, group_size, bias):
     return x.new_empty((x.shape[0], w_q.shape[0]))
 
 
+_w8a16_lib = torch.library.Library("vllm_fl_w8a16", "DEF")
+_w8a16_lib.define(
+    "linear(Tensor x, Tensor w, Tensor w_s, int group_size, Tensor? bias) -> Tensor"
+)
+
+
+@torch.library.impl(_w8a16_lib, "linear", "CompositeExplicitAutograd")
+def _w8a16_linear_impl(x, w, w_s, group_size, bias):
+    from flag_gems.fused.w8a16_gemm import w8a16_gemm
+
+    return w8a16_gemm(x, w, w_s, group_size, bias)
+
+
+@torch.library.register_fake("vllm_fl_w8a16::linear")
+def _w8a16_linear_fake(x, w, w_s, group_size, bias):
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
 class FlagGemsW4A16LinearKernel(MPLinearKernel):
-    SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8]
+    SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8, scalar_types.uint8b128]
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -66,15 +86,26 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
         K, N = c.partition_weight_shape
         if c.group_size not in _SUPPORTED_GROUPS:
             return False, f"group size {c.group_size} not in {_SUPPORTED_GROUPS}"
-        if K % c.group_size or K % 8:
+        pack = 32 // c.weight_type.size_bits
+        if K % c.group_size or K % pack:
             return False, f"K={K} not divisible by group size / pack factor"
         return True, None
 
+    def _is_8bit(self) -> bool:
+        return self.config.weight_type.size_bits == 8
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        eight_bit = self._is_8bit()
+
         def w_q_layout(x: BasevLLMParameter) -> BasevLLMParameter:
-            # checkpoint: [N, K//8] int32, K packed (input_dim=1, output_dim=0)
+            # checkpoint: [N, K//pack] int32, K packed (input_dim=1, output_dim=0)
             permute_param_layout_(x, input_dim=1, output_dim=0, packed_dim=1)
-            x.data = x.data.contiguous()
+            if eight_bit:
+                from flag_gems.fused.w8a16_gemm import unpack_uint8b128
+
+                x.data = unpack_uint8b128(x.data)  # [N, K] int8
+            else:
+                x.data = x.data.contiguous()
             return x
 
         act_dtype = self.config.act_type
@@ -100,7 +131,14 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
             x_2d = x_2d.contiguous()
         if w_s.dtype != x.dtype:  # only if act dtype differs from config
             w_s = w_s.to(x.dtype)
-        if torch.compiler.is_compiling():
+        if self._is_8bit():
+            if torch.compiler.is_compiling():
+                y = torch.ops.vllm_fl_w8a16.linear(x_2d, w_q, w_s, c.group_size, bias)
+            else:
+                from flag_gems.fused.w8a16_gemm import w8a16_gemm
+
+                y = w8a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
+        elif torch.compiler.is_compiling():
             y = torch.ops.vllm_fl_w4a16.linear(x_2d, w_q, w_s, c.group_size, bias)
         else:
             y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)

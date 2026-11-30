@@ -59,3 +59,29 @@ def test_w4a16_linear_op_matches_kernel_and_compiles(M):
     fn = torch.compile(lambda a: torch.ops.vllm_fl_w4a16.linear(a, w_q, w_s, G, None),
                        backend="eager", fullgraph=True)
     assert torch.equal(fn(x), w4a16_gemm(x, w_q, w_s, G, None))
+
+
+@needs_gpu
+@pytest.mark.parametrize("M", [1, 4, 300])
+def test_w8a16_linear_op_matches_kernel_and_compiles(M):
+    pytest.importorskip("flag_gems")
+    from flag_gems.fused.w8a16_gemm import unpack_uint8b128, w8a16_gemm
+
+    import vllm_fl.dispatch.backends.vendor.amd.w4a16_linear  # noqa: F401  (defines the op)
+
+    torch.manual_seed(0)
+    N, K, G = 256, 512, 128
+    x = (torch.randn(M, K, device="cuda") * 0.1).to(torch.bfloat16)
+    stored = torch.randint(0, 256, (N, K), dtype=torch.int32, device="cuda")  # +128 bias
+    shifts = torch.arange(4, device="cuda", dtype=torch.int32) * 8
+    packed = (stored.view(N, K // 4, 4) << shifts).sum(-1, dtype=torch.int32)
+    w = unpack_uint8b128(packed)
+    assert torch.equal(w.int(), stored - 128)
+    w_s = (torch.rand(N, K // G, device="cuda") * 1e-2).to(torch.bfloat16)
+    bias = torch.randn(N, device="cuda").to(torch.bfloat16)
+
+    ref = w8a16_gemm(x, w, w_s, G, bias)
+    assert torch.equal(torch.ops.vllm_fl_w8a16.linear(x, w, w_s, G, bias), ref)
+    fn = torch.compile(lambda a: torch.ops.vllm_fl_w8a16.linear(a, w, w_s, G, None),
+                       backend="eager", fullgraph=True)
+    assert torch.equal(fn(x), w8a16_gemm(x, w, w_s, G, None))
