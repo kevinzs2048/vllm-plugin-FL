@@ -468,8 +468,12 @@ class MiniCPM5MoEForCausalLM(
                 )
             # Capture module/control overhead without Inductor's BF16 fusion
             # changes. Parameters stay live graph inputs; weights are not copied.
+            backend = "eager"
+            if os.environ.get("FL_MINICPM5_P1_LAYER_DECODE") == "1":
+                from vllm_fl.ops.minicpm5_cpu_layers import make_layer_backend
+                backend = make_layer_backend(vllm_config)
             self._cpu_decode_graph = torch.compile(
-                self._forward_model, backend="eager", fullgraph=True, dynamic=False
+                self._forward_model, backend=backend, fullgraph=True, dynamic=False
             )
 
         if os.environ.get("FL_MINICPM5_CPU_ORDERED_ROUTER") == "1":

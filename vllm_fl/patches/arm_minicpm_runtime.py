@@ -66,7 +66,10 @@ def _install_cpu_gemm_guard():
             packed = prepare_w8a8_weight(weight)
             layer._fl_arm_head_packed = torch.nn.Parameter(packed, requires_grad=False)
 
+            print("HEAD_W8_PREPARED", n, k, packed.numel(), flush=True)
+            n_calls = 0
             def linear(x, unused_weight, bias):
+                nonlocal n_calls
                 if x.numel() == 0:
                     return x.new_empty((*x.shape[:-1], n))
                 output = operators.linear(
@@ -77,6 +80,10 @@ def _install_cpu_gemm_guard():
                     32,
                     128,
                 )
+                if x.numel() == k:
+                    n_calls += 1
+                    if n_calls in (1,128,256):
+                        print("HEAD_W8_EXECUTED", n_calls, operators.linear, flush=True)
                 output = output.to(x.dtype).reshape(*x.shape[:-1], n)
                 return output if bias is None else output + bias.to(output.dtype)
 
