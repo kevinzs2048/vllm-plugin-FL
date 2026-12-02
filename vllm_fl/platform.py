@@ -345,6 +345,13 @@ class PlatformFL(Platform):
                 import vllm_fl.dispatch.backends.vendor.metax.patches  # noqa: F401
             except Exception as e:
                 logger.warning(f"Failed to import maca patches: {e}")
+        elif cls.vendor_name == "iluvatar":
+            # Qwen4Exp QSA needs the flash-attn availability guard and the
+            # portable reshape_and_cache_flash bound before model import.
+            from vllm_fl.patches.qwen4_qsa_iluvatar import apply as _qwen4_qsa
+
+            _qwen4_qsa()
+            super().import_kernels()
         else:
             super().import_kernels()
 

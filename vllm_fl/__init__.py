@@ -178,6 +178,19 @@ def _init_vendor_device():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "iluvatar":
+        # CoreX deadlocks when several worker processes each create primary
+        # contexts on every visible GPU; seed only the worker's own device.
+        from vllm_fl.patches.iluvatar_seed import apply as _apply_iluvatar_seed
+
+        _apply_iluvatar_seed()
+        # Qwen4Exp QSA's unfused path imports flashinfer's gemma_rmsnorm; install
+        # the import hook before any model module can be imported.
+        from vllm_fl.patches.qwen4_qsa_iluvatar import (
+            install_indexer_norm_fallback as _install_qwen4_norm,
+        )
+
+        _install_qwen4_norm()
     if vendor_name == "mthreads":
         # The parent process also calls accelerator cleanup when engine startup
         # fails before workers initialize their model/kernel compatibility hooks.
@@ -248,6 +261,12 @@ def register():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "iluvatar":
+        # Qwen4-MoE checkpoints use qwen4_moe{,_text,_vision}; bind those
+        # model types before any config is read.
+        from vllm_fl.patches.qwen4_moe_alias import register_config_alias
+
+        register_config_alias()
     if vendor_name != "nvidia":
         # Other accelerators still use EMPTY wheels. NVIDIA uses upstream's
         # native CUDA extensions and must not replace failed imports with stubs.
@@ -376,6 +395,25 @@ def register_model():
         )
 
         install_worker_cleanup()
+
+    if vendor_name == "iluvatar":
+        # Qwen4-MoE checkpoints declare qwen4_moe{,_text,_vision}; bind the
+        # architecture to the shipped Qwen4Exp implementation (engine and
+        # every spawned worker run register_model()).
+        from vllm_fl.patches.qwen4_moe_alias import register_model_alias
+
+        register_model_alias()
+        # The QSA indexer calls _C::persistent_topk directly; the schema is
+        # defined during register(), so bind the CUDA dispatch here, before any
+        # model forward can reach it.
+        from vllm_fl.patches.qwen4_qsa_iluvatar import install_topk_fallback
+
+        install_topk_fallback()
+        # The Qwen4 reference tokenizer rejects renderer kwargs it does not
+        # define; wrap it once the HF renderer is constructed.
+        from vllm_fl.patches.qwen4_chat_renderer import apply as _qwen4_renderer
+
+        _qwen4_renderer()
 
     if vendor_name != "nvidia":
         # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
