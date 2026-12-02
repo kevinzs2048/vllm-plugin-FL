@@ -2,6 +2,7 @@
 """Opt-in vLLM 0.24 ARM CPU MiniCPM lifecycle compatibility."""
 
 import gc
+import sys
 from importlib import metadata
 
 import torch
@@ -54,6 +55,11 @@ def _install_cpu_gemm_guard():
             and os.getenv("FL_INT8_LMHEAD") == "1"
             and isinstance(weight, torch.Tensor)
             and not weight.is_meta
+            and (
+                sys.platform != "darwin"
+                or os.environ.get("FL_MINICPM5_DSPARK") != "1"
+                or weight.shape[1] == 2048
+            )
         ):
             from flag_gems.runtime.backend._arm.fused.w8a8_prepare import (
                 prepare_w8a8_weight,

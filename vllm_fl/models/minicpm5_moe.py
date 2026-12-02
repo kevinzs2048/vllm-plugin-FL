@@ -451,6 +451,7 @@ class MiniCPM5MoEForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._cpu_decode_graph = None
+        self._head_thread_policy = None
         decode_graph = os.environ.get("FL_MINICPM5_CPU_DECODE_GRAPH", "0")
         if decode_graph not in {"0", "1"}:
             raise ValueError("FL_MINICPM5_CPU_DECODE_GRAPH must be 0 or 1")
@@ -466,12 +467,18 @@ class MiniCPM5MoEForCausalLM(
                     "CPU decode graph requires quantized CPU, eager vLLM, "
                     "one sequence and no speculative decoding"
                 )
+            head_threads = int(os.environ.get("FL_ARM_DECODE_LINEAR_THREADS", "0"))
+            if head_threads:
+                if not 1 <= head_threads <= 64:
+                    raise ValueError("FL_ARM_DECODE_LINEAR_THREADS must be in [1,64] when active")
+                if os.environ.get("VLLM_CPU_OMP_THREADS_BIND") != "nobind":
+                    raise ValueError("Decode head threads require an unbound CPU phase worker")
+                self._head_thread_policy = (int(os.environ["FL_CPU_DECODE_THREADS"]), head_threads)
             # Capture module/control overhead without Inductor's BF16 fusion
             # changes. Parameters stay live graph inputs; weights are not copied.
-            backend = "eager"
-            if os.environ.get("FL_MINICPM5_P1_LAYER_DECODE") == "1":
-                from vllm_fl.ops.minicpm5_cpu_layers import make_layer_backend
-                backend = make_layer_backend(vllm_config)
+            from vllm_fl.ops.minicpm5_cpu_layers import make_layer_backend
+
+            backend = make_layer_backend(vllm_config)
             self._cpu_decode_graph = torch.compile(
                 self._forward_model, backend=backend, fullgraph=True, dynamic=False
             )
@@ -524,6 +531,14 @@ class MiniCPM5MoEForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if getattr(self, "_head_thread_policy", None) and hidden_states.shape[0] == 1:
+            body_threads, head_threads = self._head_thread_policy
+            if body_threads != head_threads and torch.get_num_threads() == body_threads:
+                torch._C.set_num_threads(head_threads)
+                try:
+                    return self._compute_logits(hidden_states)
+                finally:
+                    torch._C.set_num_threads(body_threads)
         return self._compute_logits(hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:

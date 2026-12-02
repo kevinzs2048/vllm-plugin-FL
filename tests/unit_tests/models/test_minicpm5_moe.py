@@ -16,6 +16,38 @@ from vllm_fl.configs.minicpm5_moe import MiniCPM5MoEConfig
 from vllm_fl.models.minicpm5_moe import MiniCPM5Gate, MiniCPM5MoEForCausalLM
 
 
+class TestMiniCPM5LayerBackend(unittest.TestCase):
+    def test_shared_switch_and_legacy_platform_profiles(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from vllm_fl.ops import minicpm5_cpu_layers as layers
+
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            kv_transfer_config=None, lora_config=None, speculative_config=None,
+        )
+        for host, machine, legacy, ordered in (
+            ("darwin", "arm64", "FL_MINICPM5_MAC_LAYER_DECODE", False),
+            ("linux", "aarch64", "FL_MINICPM5_P1_LAYER_DECODE", True),
+        ):
+            with self.subTest(host=host), patch.object(layers.sys, "platform", host), patch.object(
+                layers.platform, "machine", return_value=machine
+            ), patch.dict(os.environ, {legacy: "1"}, clear=True), patch.object(
+                layers, "use_flaggems_op", return_value=True
+            ) as enabled:
+                self.assertEqual(layers.make_layer_backend(config).keywords["ordered"], ordered)
+                os.environ["FL_MINICPM5_LAYER_DECODE"] = "0"
+                self.assertEqual(layers.make_layer_backend(config), "eager")
+                del os.environ[legacy]
+                os.environ["FL_MINICPM5_LAYER_DECODE"] = "1"
+                graph = SimpleNamespace(code="", forward=object())
+                self.assertIs(layers.make_layer_backend(config)(graph, []), graph.forward)
+                enabled.return_value = False
+                self.assertEqual(layers.make_layer_backend(config), "eager")
+
+
 class TestMiniCPM5MoEConfig(unittest.TestCase):
     def test_checkpoint_defaults_and_loading_without_remote_code(self):
         """The 15B checkpoint has head_dim != hidden_size / num_attention_heads."""

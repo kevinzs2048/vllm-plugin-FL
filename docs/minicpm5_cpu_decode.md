@@ -11,7 +11,17 @@ Keep the existing validated CPU launch profile and add:
 
 ```sh
 export FL_MINICPM5_CPU_DECODE_GRAPH=1
+export FL_MINICPM5_LAYER_DECODE=1
 ```
+
+Both supported hosts use the same plugin and FlagGems sources. The layer
+backend checks the captured FX graph for the current platform, then calls the
+shared FlagGems pre-attention, post-attention and final normalization operators.
+vLLM executes attention and updates the KV cache. A graph mismatch, disabled
+operator group (`minicpm5_layer_decode`) or unsupported configuration uses
+the eager forward. The common layer switch takes precedence over the original
+`FL_MINICPM5_MAC_LAYER_DECODE` and `FL_MINICPM5_P1_LAYER_DECODE` launch flags.
+Thread counts and the ordered router retain the settings of the host profile.
 
 Use vLLM `--enforce-eager --max-num-seqs 1`; speculative decoding must be off.
 Here `--enforce-eager` disables vLLM's model-wide Inductor compilation. The

@@ -65,6 +65,10 @@ def prepare_g32(kernel, layer):
     # its prefix into call-local scratch inside the TLE Raw compute entry.
     setattr(layer, kernel.w_q_name, None)
     setattr(layer, kernel.w_s_name, None)
+    decode_workers = int(os.environ.get("FL_ARM_DECODE_LINEAR_THREADS", "0"))
+    if not 0 <= decode_workers <= 64:
+        raise ValueError("FL_ARM_DECODE_LINEAR_THREADS must be in [0,64]")
+    kernel._fl_arm_g32_decode_workers = decode_workers
     kernel._fl_arm_g32 = (operators, n, k, split)
     return True
 
@@ -82,6 +86,8 @@ def apply_g32(kernel, layer, x, bias):
     # enabling it must not change the one-token decode matrix implementation.
     rows = x.numel() // k
     packed = layer._fl_arm_g32_packed
+    if rows == 1 and kernel._fl_arm_g32_decode_workers:
+        workers = kernel._fl_arm_g32_decode_workers
     if rows < 32:
         split = 0
     args = (
