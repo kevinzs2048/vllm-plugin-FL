@@ -32,6 +32,8 @@ from vllm_fl.utils import (
 FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
+# FLAGGEMS_W8A8_FUSEDQ=0 restores the separate quant kernel for small shapes (A/B)
+_FUSED_QUANT_GEMV = __import__("os").environ.get("FLAGGEMS_W8A8_FUSEDQ", "1") != "0"
 
 
 def _w8a8_linear_eager(
@@ -40,8 +42,14 @@ def _w8a8_linear_eager(
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    from flag_gems.fused.w8a8_gemm import w8a8_scaled_mm
+    from flag_gems.fused.w8a8_gemm import GEMV_MAX_M, w8a8_dynamic_gemv, w8a8_scaled_mm
 
+    if (_FUSED_QUANT_GEMV and x_2d.shape[0] <= 2
+            and weight.shape[0] * weight.shape[1] <= (4 << 20)):
+        # small shapes only: cold-weight bench 512x2048 10.1 -> 8.4 us, 2048x512 10.0 -> 8.3,
+        # 1024x2048 15.1 -> 13.5; large shapes gain nothing (each program recomputes the absmax)
+        # decode: quant fused into the GEMV (one launch instead of quant + GEMV; bit-identical)
+        return w8a8_dynamic_gemv(x_2d, weight, weight_scale, bias, out_dtype=x_2d.dtype)
     x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
     return w8a8_scaled_mm(
         x_q, weight, x_scale, weight_scale, bias=bias, out_dtype=x_2d.dtype
