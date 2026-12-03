@@ -40,7 +40,8 @@ _w4a16_lib.define(
 def _w4a16_linear_impl(x, w_q, w_s, group_size, bias):
     from flag_gems.fused.w4a16_gemm import w4a16_gemm
 
-    return w4a16_gemm(x, w_q, w_s, group_size, bias)
+    y = _w4a16_prefill_bf16(x, w_q, w_s, group_size, bias)
+    return y if y is not None else w4a16_gemm(x, w_q, w_s, group_size, bias)
 
 
 @torch.library.register_fake("vllm_fl_w4a16::linear")
@@ -70,6 +71,32 @@ def _w8a16_prefill_bf16(x, w, w_s, group_size, bias):
     from flag_gems.ops.linear import _linear_dot
     M, K = x.shape
     return _linear_dot(x, ent[0], bias, M, w.shape[0], K, x.device)
+
+
+_W4A16_BF16_CACHE: dict = {}
+_W4A16_BF16 = os.environ.get("VLLM_FL_W4A16_PREFILL_BF16", "1") == "1"
+# measured at M=2048/8000 only (1.18-1.33x); pp512 was -1% with the copy at M=512
+_W4A16_BF16_MIN_M = int(os.environ.get("VLLM_FL_W4A16_PREFILL_BF16_MIN_M", "1024"))
+
+
+def _w4a16_prefill_bf16(x, w_q, w_s, group_size, bias):
+    """Prefill W4A16 dense linears (Qwen4 shared experts) as a BF16 GEMM on a copy dequantized
+    once through the same prefill kernel: w4a16_gemm(I_K) = dequant(W)^T, so the copy holds
+    exactly the bf16 values that kernel multiplies (outputs equal up to accumulation order)."""
+    if not (_W4A16_BF16 and x.shape[0] >= _W4A16_BF16_MIN_M and w_q.shape[0] >= 256
+            and x.dtype in (torch.bfloat16, torch.float16)):
+        return None
+    ent = _W4A16_BF16_CACHE.get(w_q.data_ptr())
+    if ent is None or ent[1] is not w_q:
+        from flag_gems.fused.w4a16_gemm import w4a16_gemm
+        K = x.shape[1]
+        with torch.no_grad():
+            eye = torch.eye(K, dtype=x.dtype, device=x.device)
+            wd = w4a16_gemm(eye, w_q, w_s, group_size).t().contiguous()   # [N, K]
+        ent = _W4A16_BF16_CACHE[w_q.data_ptr()] = (wd, w_q)
+    from flag_gems.ops.linear import _linear_dot
+    M, K = x.shape
+    return _linear_dot(x, ent[0], bias, M, ent[0].shape[0], K, x.device)
 
 
 _w8a16_lib = torch.library.Library("vllm_fl_w8a16", "DEF")
@@ -170,7 +197,9 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
         elif torch.compiler.is_compiling():
             y = torch.ops.vllm_fl_w4a16.linear(x_2d, w_q, w_s, c.group_size, bias)
         else:
-            y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
+            y = _w4a16_prefill_bf16(x_2d, w_q, w_s, c.group_size, bias)
+            if y is None:
+                y = w4a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
         return y.reshape(x.shape[:-1] + (c.partition_weight_shape[1],))
 
 
