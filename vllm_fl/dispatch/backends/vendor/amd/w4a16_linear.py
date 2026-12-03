@@ -13,6 +13,8 @@ int32, +128 bias) are unpacked once at load time to signed int8 ``[N, K]``
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
@@ -46,6 +48,30 @@ def _w4a16_linear_fake(x, w_q, w_s, group_size, bias):
     return x.new_empty((x.shape[0], w_q.shape[0]))
 
 
+# Prefill (M >= _W8A16_BF16_MIN_M): run W8A16 projections as a BF16 GEMM on a copy dequantized
+# once (same values the K-loop dequant produces: bf16(int8 * scale) -> outputs bit-identical).
+# gfx1151 M=8000: 12288x2048 19.8 -> 15.9 ms, 9216x2048 14.8 -> 12.2, 2048x4096 6.6 -> 5.1
+# (~/qwen4-fl/t4/opt/bench_w8a16_bf16copy.txt); narrow N (GDN ba, N=64) stays on the int8 kernel.
+# Costs one BF16 copy per eligible layer (~2.6 GB on Qwen4 W4A16); decode keeps the int8 GEMV.
+_W8A16_BF16 = os.environ.get("VLLM_FL_W8A16_PREFILL_BF16", "1") == "1"
+_W8A16_BF16_MIN_M = int(os.environ.get("VLLM_FL_W8A16_PREFILL_BF16_MIN_M", "512"))
+_W8A16_BF16_CACHE: dict = {}
+
+
+def _w8a16_prefill_bf16(x, w, w_s, group_size, bias):
+    if not (_W8A16_BF16 and x.shape[0] >= _W8A16_BF16_MIN_M and w.shape[0] >= 256
+            and x.dtype in (torch.bfloat16, torch.float16)):
+        return None
+    ent = _W8A16_BF16_CACHE.get(w.data_ptr())
+    if ent is None or ent[1] is not w:
+        with torch.no_grad():
+            wd = (w.float() * w_s.float().repeat_interleave(group_size, dim=1)).to(x.dtype).contiguous()
+        ent = _W8A16_BF16_CACHE[w.data_ptr()] = (wd, w)
+    from flag_gems.ops.linear import _linear_dot
+    M, K = x.shape
+    return _linear_dot(x, ent[0], bias, M, w.shape[0], K, x.device)
+
+
 _w8a16_lib = torch.library.Library("vllm_fl_w8a16", "DEF")
 _w8a16_lib.define(
     "linear(Tensor x, Tensor w, Tensor w_s, int group_size, Tensor? bias) -> Tensor"
@@ -56,7 +82,8 @@ _w8a16_lib.define(
 def _w8a16_linear_impl(x, w, w_s, group_size, bias):
     from flag_gems.fused.w8a16_gemm import w8a16_gemm
 
-    return w8a16_gemm(x, w, w_s, group_size, bias)
+    y = _w8a16_prefill_bf16(x, w, w_s, group_size, bias)
+    return y if y is not None else w8a16_gemm(x, w, w_s, group_size, bias)
 
 
 @torch.library.register_fake("vllm_fl_w8a16::linear")
@@ -137,7 +164,9 @@ class FlagGemsW4A16LinearKernel(MPLinearKernel):
             else:
                 from flag_gems.fused.w8a16_gemm import w8a16_gemm
 
-                y = w8a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
+                y = _w8a16_prefill_bf16(x_2d, w_q, w_s, c.group_size, bias)
+                if y is None:
+                    y = w8a16_gemm(x_2d, w_q, w_s, c.group_size, bias)
         elif torch.compiler.is_compiling():
             y = torch.ops.vllm_fl_w4a16.linear(x_2d, w_q, w_s, c.group_size, bias)
         else:
