@@ -579,6 +579,9 @@ def _hc_compile_ops():
         # and what the eager / CUDA-graph decode path runs)
         if lora.shape[0] < 64:
             from vllm.models.qwen4_exp.amd.ops.hc import _hc_gate_mix
+            if lora.shape[0] <= 4 and os.environ.get("VLLM_FL_HC_INT8", "0") == "1":
+                _hc_i8_ops()
+                return _hc_gate_mix(xn, torch.ops.vllm_fl_hci8.linear(lora, weight), hc_count)
             return _hc_gate_mix(xn, torch.nn.functional.linear(lora, weight), hc_count)
         from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
         return hc_up_gate_mix(lora, weight, xn, hc_count)
@@ -589,6 +592,41 @@ def _hc_compile_ops():
 
     _HC_LIB = lib
     return torch.ops.vllm_fl_qwen4
+
+
+_HC_I8_LIB = None
+_HC_I8_CACHE: dict = {}
+
+
+def _hc_i8_ops():
+    """vllm_fl_hci8::linear(x, w_bf16): decode (M <= 4) HC projections as W8A8 with a per-row
+    int8 copy of the BF16 weight made on first use; larger M stays BF16 (F.linear)."""
+    global _HC_I8_LIB
+    if _HC_I8_LIB is not None:
+        return
+    import torch
+
+    lib = torch.library.Library("vllm_fl_hci8", "DEF")
+    lib.define("linear(Tensor x, Tensor w) -> Tensor")
+
+    @torch.library.impl(lib, "linear", "CompositeExplicitAutograd")
+    def _lin(x, w):
+        if x.shape[0] > 4:
+            return torch.nn.functional.linear(x, w)
+        q = _HC_I8_CACHE.get(w.data_ptr())
+        if q is None:
+            with torch.no_grad():
+                sc = w.float().abs().amax(1).clamp_min(1e-12) / 127.0
+                wq = torch.clamp(torch.round(w.float() / sc[:, None]), -128, 127).to(torch.int8).contiguous()
+            q = _HC_I8_CACHE[w.data_ptr()] = (wq, sc.contiguous(), w)  # keep w alive: data_ptr key
+        from flag_gems.fused.w8a8_gemm import w8a8_dynamic_gemv
+        return w8a8_dynamic_gemv(x.contiguous(), q[0], q[1], None, out_dtype=x.dtype)
+
+    @torch.library.register_fake("vllm_fl_hci8::linear")
+    def _lin_fake(x, w):
+        return x.new_empty((x.shape[0], w.shape[0]))
+
+    _HC_I8_LIB = lib
 
 
 @_on_import("vllm.models.qwen4_exp.amd.hyperconnection")
@@ -622,6 +660,9 @@ def _patch_hc_upmix(m) -> None:
 
     compile_fused = os.environ.get("VLLM_FL_QWEN4_HC_UPMIX_COMPILE", "1") == "1"
     _hc_compile_ops()
+    hc_i8 = os.environ.get("VLLM_FL_HC_INT8", "0") == "1"
+    if hc_i8:
+        _hc_i8_ops()
 
     def fused_ok(x, self=None):
         if self is not None and (self.lora_rank % 32 or self.hidden_size % 64):
@@ -637,7 +678,15 @@ def _patch_hc_upmix(m) -> None:
     def finish(self, xn):
         from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
 
-        if self.use_combine:
+        if hc_i8:  # HC down as W8A8 for M <= 4 (BF16 F.linear above that, inside the op)
+            w_dn = (self.input_mix_weight_down_block_inject.weight if self.use_combine
+                    else self.input_mix_weight_down.weight)
+            d = torch.ops.vllm_fl_hci8.linear(xn, w_dn)
+            if self.use_combine:
+                lora, injection, _ = d.split([self.lora_rank, self.hc_count, self.pad_size], dim=-1)
+            else:
+                lora, injection = d, None
+        elif self.use_combine:
             lora, injection, _ = self.input_mix_weight_down_block_inject(xn).split(
                 [self.lora_rank, self.hc_count, self.pad_size], dim=-1)
         else:
@@ -648,8 +697,35 @@ def _patch_hc_upmix(m) -> None:
                 lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
         return hc_up_gate_mix(lora, self.input_mix_weight_up.weight, xn, self.hc_count), injection
 
+    def dec_finish(self, xn):
+        # decode with VLLM_FL_HC_INT8=1: same math as vLLM's mix, HC down/up as W8A8 (M <= 4)
+        lin = torch.ops.vllm_fl_hci8.linear
+        if self.use_combine:
+            lora, injection, _ = lin(xn, self.input_mix_weight_down_block_inject.weight).split(
+                [self.lora_rank, self.hc_count, self.pad_size], dim=-1)
+        else:
+            lora, injection = lin(xn, self.input_mix_weight_down.weight), None
+        lora = m.hc_silu(lora, self.hc_count)
+        gate = lin(lora, self.input_mix_weight_up.weight)
+        return m.hc_gate_mix(xn, gate, self.hc_count), injection
+
+    def dec_mix(self, hidden_states):
+        xn = m.grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight,
+                                     self.config.rms_norm_eps, self.hc_count)
+        block_input, injection = dec_finish(self, xn)
+        return hidden_states, block_input, injection
+
+    def dec_cm(self, hidden_states, prev_block_output, prev_injection):
+        hidden_states, xn = m.hc_combine_norm(hidden_states, prev_block_output, prev_injection,
+                                              self.hc_norm.weight, self.config.rms_norm_eps,
+                                              self.hc_count)
+        block_input, injection = dec_finish(self, xn)
+        return hidden_states, block_input, injection
+
     def mix(self, hidden_states):
         if not fused_ok(hidden_states, self):
+            if hc_i8:
+                return dec_mix(self, hidden_states)
             return orig_mix(self, hidden_states)
         xn = m.grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight,
                                      self.config.rms_norm_eps, self.hc_count)
@@ -658,6 +734,8 @@ def _patch_hc_upmix(m) -> None:
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not fused_ok(hidden_states, self):
+            if hc_i8:
+                return dec_cm(self, hidden_states, prev_block_output, prev_injection)
             return orig_cm(self, hidden_states, prev_block_output, prev_injection)
         hidden_states, xn = m.hc_combine_norm(hidden_states, prev_block_output, prev_injection,
                                               self.hc_norm.weight, self.config.rms_norm_eps,
