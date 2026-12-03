@@ -667,6 +667,222 @@ def _patch_hc_upmix(m) -> None:
 
     cls.mix, cls.combine_and_mix = mix, combine_and_mix
 
+    if os.environ.get("VLLM_FL_QWEN4_HC_DECODE_FUSED", "0") == "1":
+        _install_hc_decode_fused(m, cls)
+
+
+_HC_DEC_LIB = None
+
+
+def _install_hc_decode_fused(m, cls) -> None:
+    """Decode (M <= 2): HC mix in two launches (FlagGems-vllm ops/qwen4_hc_decode.py):
+    combine + grouped RMSNorm + down|inject GEMV, then silu + up GEMV + gated mean.
+    Larger M keeps the existing path. One opaque op so torch.compile traces a single
+    node and the M test runs per call."""
+    import torch
+
+    global _HC_DEC_LIB
+    if _HC_DEC_LIB is None:
+        lib = torch.library.Library("vllm_fl_qwen4dec", "DEF")
+        lib.define("hc_mix(Tensor residual, Tensor? block_output, Tensor? injection_logits, Tensor norm_weight,"
+                   " Tensor w_down, Tensor w_up, float eps, int hc_count, int lora_rank, int max_m)"
+                   " -> (Tensor, Tensor, Tensor)")
+
+        @torch.library.impl(lib, "hc_mix", "CompositeExplicitAutograd")
+        def _hc_mix(residual, block_output, injection_logits, norm_weight, w_down, w_up, eps,
+                    hc_count, lora_rank, max_m):
+            from flaggems_vllm.ops.qwen4_hc_decode import hc_mix_decode
+            if residual.shape[0] <= max_m:
+                return hc_mix_decode(residual, norm_weight, w_down, w_up, eps, hc_count, lora_rank,
+                                     block_output, injection_logits)
+            # larger batches: same math through the existing kernels
+            if block_output is not None:
+                new, xn = m.hc_combine_norm(residual, block_output, injection_logits, norm_weight,
+                                            eps, hc_count)
+            else:
+                new, xn = residual, m.grouped_gemma_rmsnorm(residual, norm_weight, eps, hc_count)
+            down = torch.nn.functional.linear(xn, w_down)
+            from vllm.models.qwen4_exp.amd.ops.hc import _hc_gate_mix, _hc_silu
+            lora = _hc_silu(down[:, :lora_rank].contiguous(), hc_count)
+            if residual.shape[0] >= 64:
+                from flaggems_vllm.ops.qwen4_hc import hc_up_gate_mix
+                out = hc_up_gate_mix(lora, w_up, xn, hc_count)
+            else:
+                out = _hc_gate_mix(xn, torch.nn.functional.linear(lora, w_up), hc_count)
+            return (new if block_output is not None else new.clone()), out, down
+
+        @torch.library.register_fake("vllm_fl_qwen4dec::hc_mix")
+        def _hc_mix_fake(residual, block_output, injection_logits, norm_weight, w_down, w_up, eps,
+                         hc_count, lora_rank, max_m):
+            M, D = residual.shape
+            return (residual.new_empty(residual.shape), residual.new_empty((M, D // hc_count)),
+                    residual.new_empty((M, w_down.shape[0])))
+
+        _HC_DEC_LIB = lib
+    max_m = int(os.environ.get("VLLM_FL_QWEN4_HC_DECODE_MAX_M", "2"))
+    prev_mix, prev_cm = cls.mix, cls.combine_and_mix
+
+    def _w_down(self):
+        return (self.input_mix_weight_down_block_inject.weight if self.use_combine
+                else self.input_mix_weight_down.weight)
+
+    def _split(self, down):
+        if self.use_combine:
+            return down[:, self.lora_rank:self.lora_rank + self.hc_count]
+        return None
+
+    def mix(self, hidden_states):
+        if hidden_states.dtype != torch.bfloat16:
+            return prev_mix(self, hidden_states)
+        _, block_input, down = torch.ops.vllm_fl_qwen4dec.hc_mix(
+            hidden_states, None, None, self.hc_norm.weight, _w_down(self),
+            self.input_mix_weight_up.weight, self.config.rms_norm_eps, self.hc_count,
+            self.lora_rank, max_m)
+        return hidden_states, block_input, _split(self, down)
+
+    def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        if hidden_states.dtype != torch.bfloat16:
+            return prev_cm(self, hidden_states, prev_block_output, prev_injection)
+        new, block_input, down = torch.ops.vllm_fl_qwen4dec.hc_mix(
+            hidden_states, prev_block_output, prev_injection, self.hc_norm.weight, _w_down(self),
+            self.input_mix_weight_up.weight, self.config.rms_norm_eps, self.hc_count,
+            self.lora_rank, max_m)
+        return new, block_input, _split(self, down)
+
+    cls.mix, cls.combine_and_mix = mix, combine_and_mix
+
+
+_MOE_DEC_LIB = None
+_MOE_DEC_LAYERS: dict = {}
+
+
+@_on_import("vllm.models.qwen4_exp.amd.model")
+def _patch_moe_decode(m) -> None:
+    """Decode (M <= 2): W8A8 MoE block (router GEMV + top-k kept; routed experts, shared expert,
+    sigmoid gate and the weighted sum in two launches, FlagGems-vllm ops/qwen4_moe_decode.py).
+    One opaque op per layer; larger M runs the original forward inside it."""
+    if os.environ.get("VLLM_FL_QWEN4_MOE_DECODE", "0") != "1":
+        return
+    import torch
+
+    cls = m.Qwen4ExpSparseMoeBlock
+    orig_forward = cls.forward
+    max_m = int(os.environ.get("VLLM_FL_QWEN4_MOE_DECODE_MAX_M", "2"))
+    global _MOE_DEC_LIB
+    if _MOE_DEC_LIB is None:
+        lib = torch.library.Library("vllm_fl_qwen4moe", "DEF")
+        lib.define("moe_block(Tensor x, int key) -> Tensor")
+
+        @torch.library.impl(lib, "moe_block", "CompositeExplicitAutograd")
+        def _moe_block(x, key):
+            mod = _MOE_DEC_LAYERS[key]
+            if x.shape[0] > max_m or not _fused_ok(mod):
+                return orig_forward(mod, x)
+            from flaggems_vllm.ops.qwen4_moe_decode import qwen4_moe_decode_w8a8
+            from vllm_fl.ops.fused_moe.router import fused_topk
+            logits = mod.gate(x)
+            if isinstance(logits, tuple):
+                logits = logits[0]
+            tw, ids, _ = fused_topk(x, logits, mod._fl_top_k, mod._fl_renorm)
+            ex, se = mod.experts.routed_experts, mod.shared_expert
+            return qwen4_moe_decode_w8a8(
+                x, tw, ids.to(torch.int32), ex.w13_weight, ex.w13_weight_scale, ex.w2_weight,
+                ex.w2_weight_scale, se.gate_up_proj.weight, se.gate_up_proj.weight_scale,
+                se.down_proj.weight, se.down_proj.weight_scale, mod.shared_expert_gate.weight)
+
+        @torch.library.register_fake("vllm_fl_qwen4moe::moe_block")
+        def _moe_block_fake(x, key):
+            return x.new_empty(x.shape)
+
+        _MOE_DEC_LIB = lib
+
+    def _fused_ok(mod):
+        ok = getattr(mod, "_fl_moe_dec_ok", None)
+        if ok is None:
+            ex, se = getattr(mod.experts, "routed_experts", None), getattr(mod, "shared_expert", None)
+            checks = {}
+            checks["routed_scaling_1"] = float(getattr(mod.experts, "routed_scaling_factor", 1.0)) == 1.0
+            try:
+                checks["shared_expert"] = se is not None
+                checks["w13_int8"] = getattr(ex, "w13_weight", None) is not None and ex.w13_weight.dtype == torch.int8
+                checks["w13_scale_3d"] = ex.w13_weight_scale.dim() == 3
+                checks["shared_gu_int8"] = se is not None and se.gate_up_proj.weight.dtype == torch.int8
+                checks["shared_dn_int8"] = se is not None and se.down_proj.weight.dtype == torch.int8
+                checks["gate_bf16"] = mod.shared_expert_gate.weight.dtype == torch.bfloat16
+                checks["no_sp"] = not getattr(mod, "is_sequence_parallel", False)
+                checks["tp1"] = getattr(mod, "tp_size", 1) == 1 and getattr(mod, "ep_size", 1) == 1
+                checks["n_experts"] = ex.w13_weight.shape[0] == getattr(mod, "n_routed_experts", -1)
+            except AttributeError as e:
+                checks["attr"] = repr(e)
+            ok = all(v is True for v in checks.values())
+            mod._fl_moe_dec_ok = ok
+            if not _LOGGED.get("moe_decode"):
+                _LOGGED["moe_decode"] = True
+                shapes = {}
+                for n in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+                    t = getattr(ex, n, None)
+                    shapes[n] = None if t is None else (tuple(t.shape), str(t.dtype))
+                logger.info("Qwen4 MoE decode fused path: %s checks=%s shapes=%s shared=%s",
+                            "on" if ok else "off", checks, shapes, type(se).__name__)
+        return ok
+
+    orig_init = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        cfg = (kwargs.get("vllm_config") or args[0]).model_config.hf_text_config
+        self._fl_top_k = int(cfg.num_experts_per_tok)
+        self._fl_renorm = bool(getattr(cfg, "norm_topk_prob", True))
+        # registered here (not in forward): Dynamo must not trace a global dict mutation
+        self._fl_moe_key = len(_MOE_DEC_LAYERS)
+        _MOE_DEC_LAYERS[self._fl_moe_key] = self
+
+    def forward(self, hidden_states, already_sequence_parallel=False):
+        if hidden_states.dim() != 2 or hidden_states.dtype != torch.bfloat16:
+            return orig_forward(self, hidden_states, already_sequence_parallel)
+        return torch.ops.vllm_fl_qwen4moe.moe_block(hidden_states, self._fl_moe_key)
+
+    cls.__init__ = __init__
+    cls.forward = forward
+
+
+@_on_import("vllm.model_executor.layers.logits_processor")
+def _patch_lmhead_int8(m) -> None:
+    """VLLM_FL_LMHEAD_INT8=1: lm_head as W8A8 (per-row int8 weight quantized once on first use,
+    dynamic per-token int8 activations). Changes numerics (logit rel err ~1e-2); decode reads
+    0.5 GB instead of 1.0 GB per token (248320x2048: 4.1 -> 2.1 ms at M=1/2). Off by default."""
+    if os.environ.get("VLLM_FL_LMHEAD_INT8", "0") != "1":
+        return
+    import torch
+
+    cls = m.LogitsProcessor
+    orig = cls._apply_head
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        w = getattr(lm_head, "weight", None)
+        if (embedding_bias is not None or w is None or w.dtype != torch.bfloat16
+                or hidden_states.dtype != torch.bfloat16 or w.dim() != 2):
+            return orig(self, lm_head, hidden_states, embedding_bias)
+        q = getattr(lm_head, "_fl_i8", None)
+        if q is None:
+            with torch.no_grad():
+                sc = w.float().abs().amax(1).clamp_min(1e-12) / 127.0
+                wq = torch.clamp(torch.round(w.float() / sc[:, None]), -128, 127).to(torch.int8).contiguous()
+            q = lm_head._fl_i8 = (wq, sc.contiguous())
+            if not _LOGGED.get("lmhead_i8"):
+                _LOGGED["lmhead_i8"] = True
+                logger.info("lm_head int8 (per-row) enabled: %s", tuple(wq.shape))
+        from vllm_fl.quantization.w8a8.linear import _w8a8_linear_eager
+        from flag_gems.fused.w8a8_gemm import w8a8_dynamic_gemv
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if x.shape[0] <= 4:
+            out = w8a8_dynamic_gemv(x, q[0], q[1], None, out_dtype=torch.bfloat16)
+        else:
+            out = _w8a8_linear_eager(x, q[0], q[1], None)
+        return out.view(*hidden_states.shape[:-1], q[0].shape[0])
+
+    cls._apply_head = _apply_head
+
 
 def install() -> None:
     """Install the qwen4_moe config mapping and the qwen4_exp import hooks."""
