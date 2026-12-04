@@ -15,6 +15,10 @@ def install_gemv():
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
         TritonWNA16Experts, _resize_cache,
     )
+    original = TritonWNA16Experts.apply
+    if getattr(original, "_qwen4_g32_decode", False):
+        return
+
     enable_b2 = os.environ.get("VLLM_FL_QWEN4_MOE_B2") == "1"
     if enable_b2:
         from flag_gems.fused.qwen4_w4a16_expert_direct import qwen4_expert_direct
@@ -35,9 +39,9 @@ def install_gemv():
 
         single_project = make_project(qwen4_expert_dot)
 
-    original = TritonWNA16Experts.apply
-    if getattr(original, "_qwen4_g32_decode", False):
-        return
+    use_layout_graphs = os.environ.get("MR_LAYOUT_COLD_GRAPH") == "1"
+    if use_layout_graphs:
+        from vllm_fl.patches import qwen4_expert_layout
 
     @wraps(original)
     def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
@@ -77,9 +81,9 @@ def install_gemv():
                 and self.w1_scale.stride(-1) == self.w2_scale.stride(-1) == 1):
             gate_project = down_project = qwen4_expert_word
             gate_tile, down_tile = (4, 256, 4), (8, 64, 2)
-        from vllm_fl.patches.qwen4_expert_layout import wrap
-        gate_project=wrap(gate_project)
-        down_project=wrap(down_project)
+        if use_layout_graphs and tokens == 1:
+            gate_project = qwen4_expert_layout.wrap(gate_project)
+            down_project = qwen4_expert_layout.wrap(down_project)
         gate_project(hidden_states, w1, intermediate, self.w1_scale, topk_ids,
                          topk_weights, 8, False, *gate_tile)
         self.activation(activation, active, intermediate)
@@ -89,5 +93,5 @@ def install_gemv():
 
     apply._qwen4_g32_decode = True
     TritonWNA16Experts.apply = apply
-    from vllm_fl.patches.qwen4_expert_layout import install as install_layout_switch
-    install_layout_switch()
+    if use_layout_graphs:
+        qwen4_expert_layout.install()
