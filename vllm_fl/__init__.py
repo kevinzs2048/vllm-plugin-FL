@@ -223,6 +223,10 @@ def register_model():
         from vllm_fl.models.minicpm5_registration import register_minicpm5
 
         register_minicpm5()
+        if os.environ.get("FL_QWEN4_ARM") == "1":
+            from vllm_fl.models.qwen4_arm_registration import register_qwen4_arm
+            register_qwen4_arm()
+
 
     # General plugins are loaded independently in spawned model-inspection and
     # worker processes, so all runtime compatibility hooks must be idempotent.
