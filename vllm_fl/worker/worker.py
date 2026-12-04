@@ -586,6 +586,16 @@ class WorkerFL(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if (
+            self.vllm_config.model_config.quantization == "compressed-tensors"
+            and getattr(current_platform, "vendor_name", None) == "iluvatar"
+            and self.vllm_config.model_config.architecture
+            == "Qwen4ExpForConditionalGeneration"
+            and self.vllm_config.parallel_config.tensor_parallel_size == 1
+        ):
+            from vllm_fl.patches.qwen4_wna16_iluvatar import install
+
+            install(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),

@@ -261,6 +261,8 @@ _TOPK_SCHEMAS = {
     ),
 }
 _topk_lib = None
+_qwen4_w4a16_topk_width = 0
+_qwen4_topk_logged = set()
 
 
 def _topk_reference_impl(logits, lengths, output, workspace, k, max_seq_len):
@@ -273,6 +275,30 @@ def _topk_reference_impl(logits, lengths, output, workspace, k, max_seq_len):
 
     num_rows, width = logits.shape
     k = int(k)
+    if (
+        0 < width <= _qwen4_w4a16_topk_width
+        and k == 512
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and lengths.numel() == num_rows
+        and lengths.is_contiguous()
+        and lengths.dtype in (torch.int32, torch.int64)
+        and output.shape == (num_rows, k)
+        and output.dtype == torch.int32
+        and output.stride(1) == 1
+        and num_rows > 0
+    ):
+        from flag_gems.fused.qwen4_qsa_topk import qwen4_qsa_topk
+
+        regime = width >= 4096
+        if regime not in _qwen4_topk_logged:
+            _qwen4_topk_logged.add(regime)
+            logging.getLogger("vllm").info(
+                "FlagGems Qwen4 W4A16 QSA top-k selected, rows=%d width=%d k=%d dtype=%s",
+                num_rows, width, k, logits.dtype,
+            )
+        qwen4_qsa_topk(logits, lengths, output)
+        return
     ends = lengths.reshape(-1).to(torch.int64)
     cols = torch.arange(width, device=logits.device)
     masked = logits.masked_fill(cols.unsqueeze(0) >= ends.unsqueeze(1), float("-inf"))
